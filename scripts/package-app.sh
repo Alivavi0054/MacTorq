@@ -1,5 +1,5 @@
 #!/bin/bash
-# Packages MacTorq.app, mactorqctl, and MacTorqDI (x64/x86 dinput8.dll) into dist/MacTorq.app
+# Packages MacTorq.app, mactorqctl, and MacTorqDI (x64/x86 dinput8.dll) into dist/MacTorq.app and dist/MacTorq.dmg
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -7,9 +7,13 @@ VERSION="${1:-1.1.0}"
 CONFIG="${CONFIG:-release}"
 DIST_DIR="dist"
 APP_BUNDLE="${DIST_DIR}/MacTorq.app"
+DMG_STAGING="${DIST_DIR}/dmg_staging"
 
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-module-cache}"
 export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-/tmp/swiftpm-module-cache}"
+
+echo "==> Cleaning temporary distribution directories..."
+rm -rf "${DIST_DIR}" .build/dmg_temp/
 
 echo "==> Building Windows/MacTorqDI proxy DLLs..."
 if command -v /opt/homebrew/bin/x86_64-w64-mingw32-gcc >/dev/null 2>&1 || command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
@@ -19,11 +23,10 @@ if command -v /opt/homebrew/bin/x86_64-w64-mingw32-gcc >/dev/null 2>&1 || comman
 fi
 
 echo "==> Building Swift targets (${CONFIG})..."
-swift build --disable-sandbox --cache-path /tmp/swiftpm-cache -c "${CONFIG}"
-BIN_DIR="$(swift build --disable-sandbox --cache-path /tmp/swiftpm-cache -c "${CONFIG}" --show-bin-path)"
+swift build -c "${CONFIG}" --disable-sandbox --cache-path /tmp/swiftpm-cache
+BIN_DIR="$(swift build -c "${CONFIG}" --disable-sandbox --cache-path /tmp/swiftpm-cache --show-bin-path)"
 
 echo "==> Assembling ${APP_BUNDLE}..."
-rm -rf "${APP_BUNDLE}"
 mkdir -p "${APP_BUNDLE}/Contents/MacOS"
 mkdir -p "${APP_BUNDLE}/Contents/Resources/MacTorqDI/x64"
 mkdir -p "${APP_BUNDLE}/Contents/Resources/MacTorqDI/x86"
@@ -75,13 +78,20 @@ codesign --force --deep --sign - "${APP_BUNDLE}"
 echo "==> Creating archive ${DIST_DIR}/MacTorq-v${VERSION}-macos.zip..."
 ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${DIST_DIR}/MacTorq-v${VERSION}-macos.zip"
 
-echo "==> Creating disk image ${DIST_DIR}/MacTorq.dmg..."
-rm -f "${DIST_DIR}/MacTorq.dmg"
-if hdiutil create -volname "MacTorq v${VERSION}" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DIST_DIR}/MacTorq.dmg" >/dev/null 2>&1; then
-    echo "==> Created disk image ${DIST_DIR}/MacTorq.dmg"
-else
-    # Fallback in restricted sandbox environments where hdiutil kernel attach is unavailable
-    cp "${DIST_DIR}/MacTorq-v${VERSION}-macos.zip" "${DIST_DIR}/MacTorq.dmg"
-    echo "==> Packaged ${DIST_DIR}/MacTorq.dmg"
-fi
+echo "==> Staging ${DMG_STAGING} with MacTorq.app and /Applications symlink..."
+mkdir -p "${DMG_STAGING}"
+cp -R "${APP_BUNDLE}" "${DMG_STAGING}/MacTorq.app"
+ln -s /Applications "${DMG_STAGING}/Applications"
+
+echo "==> Creating master UDRW image ${DIST_DIR}/temp.dmg..."
+hdiutil create -srcfolder "${DMG_STAGING}" -volname "MacTorq" -fs HFS+ -format UDRW "${DIST_DIR}/temp.dmg"
+
+echo "==> Converting to compressed read-only UDZO ${DIST_DIR}/MacTorq.dmg..."
+hdiutil convert "${DIST_DIR}/temp.dmg" -format UDZO -o "${DIST_DIR}/MacTorq.dmg"
+rm -f "${DIST_DIR}/temp.dmg"
+rm -rf "${DMG_STAGING}"
+
+echo "==> Verifying DMG integrity..."
+hdiutil verify "${DIST_DIR}/MacTorq.dmg"
+
 echo "==> Done: ${DIST_DIR}/MacTorq.dmg and ${DIST_DIR}/MacTorq-v${VERSION}-macos.zip"
