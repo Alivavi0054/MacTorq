@@ -127,6 +127,8 @@ public struct HapticsBreakdown: Sendable, Equatable {
 /// Real-time telemetry force, haptic layer, and wheel-conditioning synthesizer.
 public struct HapticsEngine: Sendable {
     private var roadFilter: Biquad
+    private var roadLowPass = OnePoleLowPass(cutoffHz: 85)
+    private var curbLowPass = OnePoleLowPass(cutoffHz: 95)
     private var curbOsc = Oscillator()
     private var offTrackOsc = Oscillator()
     private var absOsc = Oscillator()
@@ -151,6 +153,8 @@ public struct HapticsEngine: Sendable {
 
     public mutating func reset() {
         roadFilter.reset()
+        roadLowPass.reset()
+        curbLowPass.reset()
         aligningFilter.reset()
         gearImpulse = ImpulseGenerator()
         impactImpulse = ImpulseGenerator()
@@ -217,11 +221,13 @@ public struct HapticsEngine: Sendable {
                 let wave = curbOsc.process(frequency: speedFreq, shape: .sawtooth, dt: dt)
                 let suspBoost = clamp(Double(abs(mx.suspensionVelocity[F1Wheel.frontLeft]) + abs(mx.suspensionVelocity[F1Wheel.frontRight])) * 0.8, 0, 0.6)
                 let bias = (flKerb - frKerb) * 0.12
-                out.curbs = clamp((wave * (0.28 + suspBoost) * kerbPresence + bias) * speedScale * h.curbs.effectiveGain, -1, 1)
+                let rawCurb = (wave * (0.28 + suspBoost) * kerbPresence + bias) * speedScale * h.curbs.effectiveGain
+                curbLowPass.cutoffHz = clamp(h.curbsLowPassHz, 10, 200)
+                out.curbs = clamp(curbLowPass.process(rawCurb, dt: dt), -1, 1)
             }
         }
 
-        // 2b. Road texture (band-filtered front suspension velocity)
+        // 2b. Road texture (band-filtered + low-pass filtered front suspension velocity)
         if h.roadTexture.effectiveGain > 0 && telemetry.hasMotionEx {
             let targetFreq = h.roadTexture.frequencyHz > 0 ? h.roadTexture.frequencyHz : 38
             if abs(roadFilter.frequency - targetFreq) > 0.5 {
@@ -230,8 +236,10 @@ public struct HapticsEngine: Sendable {
             let flVel = Double(mx.suspensionVelocity[F1Wheel.frontLeft])
             let frVel = Double(mx.suspensionVelocity[F1Wheel.frontRight])
             let rawRoad = (flVel - frVel) * 0.65 + (flVel + frVel) * 0.25
-            let filtered = roadFilter.process(rawRoad)
-            out.roadTexture = clamp(filtered * 0.45 * speedScale * h.roadTexture.effectiveGain, -1, 1)
+            let bandFiltered = roadFilter.process(rawRoad)
+            roadLowPass.cutoffHz = clamp(h.roadTextureLowPassHz, 10, 200)
+            let lowPassed = roadLowPass.process(bandFiltered, dt: dt)
+            out.roadTexture = clamp(lowPassed * 0.45 * speedScale * h.roadTexture.effectiveGain, -1, 1)
         }
 
         // 2c. Grass & gravel (off-track rumble)
@@ -365,7 +373,11 @@ public struct HapticsEngine: Sendable {
             understeerScale = max(0.15, 1.0 - drop)
         }
 
-        let sat = normalisedLat * settings.aligningTorqueGain * understeerScale
+        let gamma = clamp(settings.responseCurveGamma, 0.4, 2.5)
+        let shapedLat = normalisedLat >= 0
+            ? pow(abs(normalisedLat), gamma)
+            : -pow(abs(normalisedLat), gamma)
+        let sat = shapedLat * settings.aligningTorqueGain * understeerScale
 
         // Speed-dependent centring pull opposing current steering angle.
         let speedFactor = clamp(telemetry.speedMps / 55.0, 0, 1)
@@ -374,6 +386,32 @@ public struct HapticsEngine: Sendable {
 
         let combined = sat + centring
         return clamp(aligningFilter.process(combined, dt: dt), -1.5, 1.5)
+    }
+
+    /// Evaluates the steady-state torque output vs. normalized telemetry input `0.0...1.0` for UI response curve visualization.
+    public static func evaluateResponseCurve(
+        input: Double,
+        preset: Preset
+    ) -> (shaped: Double, limited: Double, clipped: Bool) {
+        let x = clamp(abs(input), 0, 1)
+        guard x > 1e-5 else { return (0, 0, false) }
+        let gamma = clamp(preset.telemetryForce.responseCurveGamma, 0.4, 2.5)
+        let satRaw = pow(x, gamma) * preset.telemetryForce.aligningTorqueGain
+        let withMin = applyMinimumForce(satRaw, minimumForce: preset.output.minimumForce)
+        let gained = withMin * preset.output.masterGain
+        let ceiling = clamp(preset.output.torqueCeiling, 0.05, 1.0)
+        let kneeFraction = clamp(preset.output.softKnee, 0.5, 1.0)
+        let kneeStart = ceiling * kneeFraction
+        let clipped = gained > ceiling
+        let limited: Double
+        if gained <= kneeStart || kneeFraction >= 0.999 {
+            limited = min(gained, ceiling)
+        } else {
+            let span = max(1e-6, ceiling - kneeStart)
+            let excess = (gained - kneeStart) / span
+            limited = min(ceiling, kneeStart + span * tanh(excess))
+        }
+        return (satRaw, clamp(limited, 0, 1), clipped)
     }
 
     /// Computes friction, viscous damping, rim inertia, centre spring, and software end-stop forces.

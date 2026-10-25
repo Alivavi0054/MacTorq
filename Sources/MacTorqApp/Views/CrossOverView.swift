@@ -13,19 +13,51 @@ public struct CrossOverView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("CrossOver & DirectInput 8 Proxy Installer")
-                            .font(.title2.bold())
-                        Text("Injects MacTorqDI dinput8.dll into your F1 25 CrossOver bottle and configures Wine DLL overrides.")
-                            .font(.caption)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("CrossOver & DirectInput 8 Proxy Installer")
+                                .font(.title2.bold())
+                            Text("Injects MacTorqDI dinput8.dll into your F1 25 CrossOver bottle and configures Wine DLL overrides.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if vm.hasCustomBottlesPath {
+                            Button("Reset to Default") {
+                                vm.resetBottlesFolderToDefault()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        Button("Choose Custom Bottles Folder...") {
+                            vm.chooseCustomBottlesFolder()
+                        }
+                        .buttonStyle(.bordered)
+                        Button("Rescan Bottles") {
+                            vm.refreshBottles()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 8) {
+                        Image(systemName: vm.hasCustomBottlesPath ? "folder.fill.badge.gearshape" : "folder")
+                            .foregroundStyle(vm.hasCustomBottlesPath ? .cyan : .secondary)
+                        Text("Active Search Path:")
+                            .font(.caption.bold())
                             .foregroundStyle(.secondary)
+                        Text(vm.activeBottlesSearchPath)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                        Spacer()
+                        Text(vm.hasCustomBottlesPath ? "Custom Path" : "Default Path")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill((vm.hasCustomBottlesPath ? Color.cyan : Color.secondary).opacity(0.2)))
+                            .foregroundStyle(vm.hasCustomBottlesPath ? .cyan : .secondary)
                     }
-                    Spacer()
-                    Button("Rescan Bottles") {
-                        vm.refreshBottles()
-                    }
-                    .buttonStyle(.bordered)
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
@@ -40,7 +72,7 @@ public struct CrossOverView: View {
                         .font(.headline)
 
                     if vm.bottles.isEmpty {
-                        Text("No CrossOver bottles found in \(vm.crossOverManager.bottlesDirectory.path).")
+                        Text("No CrossOver bottles found in \(vm.activeBottlesSearchPath).")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 12)

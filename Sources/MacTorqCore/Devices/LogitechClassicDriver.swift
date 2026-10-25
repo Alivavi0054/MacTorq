@@ -22,6 +22,7 @@ public final class LogitechClassicDriver: WheelDriver, @unchecked Sendable {
         var lastLEDMask: UInt8 = 0xFF
         var flashPhase: Bool = false
         var lastFlashToggleNs: UInt64 = 0
+        var pedalSettings: PedalSettings = .logitechG29G920
     }
 
     public init(model: WheelModel, transport: HIDTransport) {
@@ -141,6 +142,10 @@ public final class LogitechClassicDriver: WheelDriver, @unchecked Sendable {
         }
     }
 
+    public func setPedalSettings(_ settings: PedalSettings) {
+        stateLock.withLock { $0.pedalSettings = settings }
+    }
+
     public func decodeInput(reportID: UInt32, bytes: UnsafeRawBufferPointer) -> WheelInputSample? {
         guard bytes.count >= 7 else { return nil }
 
@@ -152,48 +157,109 @@ public final class LogitechClassicDriver: WheelDriver, @unchecked Sendable {
             payload = bytes
         }
 
+        let currentPedalSettings = stateLock.withLock { $0.pedalSettings }
+
         // If descriptor elements with bit offsets are available, use them.
         if let steerElem = descriptorLayout.steeringElement,
+           (steerElem.reportID == 0 || reportID == 0 || steerElem.reportID == reportID),
            let rawSteer = HIDReportDescriptorParser.extractValue(for: steerElem, payload: payload) {
             let steer = HIDReportDescriptorParser.normalize(rawSteer, element: steerElem, signed: true)
-            var throttle = 0.0
-            var brake = 0.0
-            var clutch = 0.0
-            if let thElem = descriptorLayout.throttleElement,
-               let rawTh = HIDReportDescriptorParser.extractValue(for: thElem, payload: payload) {
-                throttle = 1.0 - HIDReportDescriptorParser.normalize(rawTh, element: thElem, signed: false)
+            let hasDescriptorPedals = descriptorLayout.throttleElement != nil
+                || descriptorLayout.brakeElement != nil
+                || descriptorLayout.clutchElement != nil
+                || !descriptorLayout.pedalAxisElements.isEmpty
+
+            let pedals: (throttle: Double, brake: Double, clutch: Double)
+            if hasDescriptorPedals {
+                pedals = HIDReportDescriptorParser.extractPedals(
+                    layout: descriptorLayout,
+                    payload: payload,
+                    settings: currentPedalSettings,
+                    isLogitechDevice: true
+                )
+            } else {
+                pedals = Self.decodeRawLogitechPedals(payload: payload, settings: currentPedalSettings)
             }
-            if let brElem = descriptorLayout.brakeElement,
-               let rawBr = HIDReportDescriptorParser.extractValue(for: brElem, payload: payload) {
-                brake = 1.0 - HIDReportDescriptorParser.normalize(rawBr, element: brElem, signed: false)
-            }
-            if let clElem = descriptorLayout.clutchElement,
-               let rawCl = HIDReportDescriptorParser.extractValue(for: clElem, payload: payload) {
-                clutch = 1.0 - HIDReportDescriptorParser.normalize(rawCl, element: clElem, signed: false)
-            }
+
             var buttons: UInt64 = 0
             for (idx, bElem) in descriptorLayout.buttonElements.prefix(64).enumerated() {
                 if let v = HIDReportDescriptorParser.extractValue(for: bElem, payload: payload), v != 0 {
                     buttons |= (1 << UInt64(idx))
                 }
             }
-            return WheelInputSample(steering: steer, throttle: throttle, brake: brake, clutch: clutch, buttons: buttons)
+            return WheelInputSample(
+                steering: steer,
+                throttle: pedals.throttle,
+                brake: pedals.brake,
+                clutch: pedals.clutch,
+                buttons: buttons
+            )
         }
 
-        // Standard G29 / G27 native HID report fallback:
-        // Bytes 0..2: D-pad + 20 buttons
-        // Bytes 3..4: 16-bit unsigned steering (0..65535, 32768 = centre)
-        // Byte 5: Throttle (255 = released, 0 = full)
-        // Byte 6: Brake (255 = released, 0 = full)
-        // Byte 7 (optional): Clutch (255 = released, 0 = full)
+        // Raw Logitech native HID report fallback:
+        // - Extended G29 PS4/PC native report (10..12 bytes):
+        //   Bytes 0..3: D-pad (low nibble) + 24/25 buttons
+        //   Bytes 4..5: 16-bit unsigned steering (0..65535, 32768 = centre)
+        //   Byte 6: Throttle / Axis.Y (255 = unpressed 0%, 0 = full 100%)
+        //   Byte 7: Brake / Axis.Rz (255 = unpressed 0%, 0 = full 100%)
+        //   Byte 8: Clutch / Axis.X or Axis.Slider (255 = unpressed 0%, 0 = full 100%)
+        // - Classic 7/8-byte G27/G25/G29 report:
+        //   Bytes 0..2: D-pad + 20 buttons
+        //   Bytes 3..4: 16-bit unsigned steering (0..65535, 32768 = centre)
+        //   Byte 5: Throttle / Axis.Y (255 = unpressed 0%, 0 = full 100%)
+        //   Byte 6: Brake / Axis.Rz (255 = unpressed 0%, 0 = full 100%)
+        //   Byte 7 (optional): Clutch / Axis.X or Axis.Slider (255 = unpressed 0%, 0 = full 100%)
         guard payload.count >= 7 else { return nil }
-        let buttons = UInt64(payload[0] >> 4) | (UInt64(payload[1]) << 4) | (UInt64(payload[2]) << 12)
-        let rawSteer = UInt16(payload[3]) | (UInt16(payload[4]) << 8)
+        let buttons: UInt64
+        let rawSteer: UInt16
+        if payload.count >= 10 {
+            buttons = UInt64(payload[0] >> 4)
+                | (UInt64(payload[1]) << 4)
+                | (UInt64(payload[2]) << 12)
+                | (UInt64(payload[3]) << 20)
+            rawSteer = UInt16(payload[4]) | (UInt16(payload[5]) << 8)
+        } else {
+            buttons = UInt64(payload[0] >> 4) | (UInt64(payload[1]) << 4) | (UInt64(payload[2]) << 12)
+            rawSteer = UInt16(payload[3]) | (UInt16(payload[4]) << 8)
+        }
         let steering = clamp((Double(rawSteer) - 32767.5) / 32767.5, -1, 1)
-        let throttle = clamp(1.0 - Double(payload[5]) / 255.0, 0, 1)
-        let brake = clamp(1.0 - Double(payload[6]) / 255.0, 0, 1)
-        let clutch = payload.count >= 8 ? clamp(1.0 - Double(payload[7]) / 255.0, 0, 1) : 0
-        return WheelInputSample(steering: steering, throttle: throttle, brake: brake, clutch: clutch, buttons: buttons)
+        let pedals = Self.decodeRawLogitechPedals(payload: payload, settings: currentPedalSettings)
+        return WheelInputSample(
+            steering: steering,
+            throttle: pedals.throttle,
+            brake: pedals.brake,
+            clutch: pedals.clutch,
+            buttons: buttons
+        )
+    }
+
+    private static func decodeRawLogitechPedals(
+        payload: UnsafeRawBufferPointer,
+        settings: PedalSettings
+    ) -> (throttle: Double, brake: Double, clutch: Double) {
+        if payload.count >= 10 {
+            let axisY = payload[6]
+            let axisRz = payload[7]
+            let axisClutch: UInt8? = payload.count >= 9 ? payload[8] : nil
+            return HIDReportDescriptorParser.resolveRawPedalBytes(
+                axisY: axisY,
+                axisRz: axisRz,
+                axisClutch: axisClutch,
+                settings: settings,
+                isLogitechDevice: true
+            )
+        } else {
+            let axisY = payload[5]
+            let axisRz = payload[6]
+            let axisClutch: UInt8? = payload.count >= 8 ? payload[7] : nil
+            return HIDReportDescriptorParser.resolveRawPedalBytes(
+                axisY: axisY,
+                axisRz: axisRz,
+                axisClutch: axisClutch,
+                settings: settings,
+                isLogitechDevice: true
+            )
+        }
     }
 
     public func shutdown() {

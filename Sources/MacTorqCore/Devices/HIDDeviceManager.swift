@@ -19,17 +19,28 @@ public struct DiscoveredWheel: Sendable, Equatable, Identifiable, Hashable {
     }
 }
 
-/// Input-only fallback driver for recognised wheels whose FFB output protocol is not yet supported.
+/// Input-only fallback driver for recognised wheels whose FFB output protocol is not yet supported (e.g. Logitech G920 / G923).
 public final class InputOnlyWheelDriver: WheelDriver, @unchecked Sendable {
     public let model: WheelModel
     public let capabilities: WheelCapabilities
     public let transport: HIDTransport
     private let layout: HIDPIDDescriptorLayout
+    private let pedalSettingsLock: Locked<PedalSettings>
+
+    public var isLogitechDevice: Bool {
+        model.vendorID == WheelCatalog.logitechVID
+            || transport.info.vendorID == WheelCatalog.logitechVID
+            || model.id.hasPrefix("logitech.")
+    }
 
     public init(model: WheelModel, transport: HIDTransport) {
         self.model = model
         self.transport = transport
         self.layout = HIDReportDescriptorParser.analyze(elements: transport.elements)
+        let isLogi = model.vendorID == WheelCatalog.logitechVID
+            || transport.info.vendorID == WheelCatalog.logitechVID
+            || model.id.hasPrefix("logitech.")
+        self.pedalSettingsLock = Locked(isLogi ? .logitechG29G920 : PedalSettings())
         self.capabilities = WheelCapabilities(
             hasForceFeedback: false,
             forceAxes: 0,
@@ -51,6 +62,9 @@ public final class InputOnlyWheelDriver: WheelDriver, @unchecked Sendable {
     public func setAutocenter(_ strength: Double) throws {}
     public func setTorque(_ normalized: Double) throws {}
     public func setLEDs(fraction: Double, flash: Bool) throws {}
+    public func setPedalSettings(_ settings: PedalSettings) {
+        pedalSettingsLock.set(settings)
+    }
 
     public func decodeInput(reportID: UInt32, bytes: UnsafeRawBufferPointer) -> WheelInputSample? {
         guard !bytes.isEmpty else { return nil }
@@ -60,27 +74,74 @@ public final class InputOnlyWheelDriver: WheelDriver, @unchecked Sendable {
         } else {
             payload = bytes
         }
-        guard let steerElem = layout.steeringElement,
-              let rawSteer = HIDReportDescriptorParser.extractValue(for: steerElem, payload: payload) else {
-            return nil
+        let currentPedalSettings = pedalSettingsLock.value
+        let isLogi = isLogitechDevice
+
+        if let steerElem = layout.steeringElement,
+           (steerElem.reportID == 0 || reportID == 0 || steerElem.reportID == reportID),
+           let rawSteer = HIDReportDescriptorParser.extractValue(for: steerElem, payload: payload) {
+            let steer = HIDReportDescriptorParser.normalize(rawSteer, element: steerElem, signed: true)
+            let pedals = HIDReportDescriptorParser.extractPedals(
+                layout: layout,
+                payload: payload,
+                settings: currentPedalSettings,
+                isLogitechDevice: isLogi
+            )
+            var buttons: UInt64 = 0
+            for (idx, bElem) in layout.buttonElements.prefix(64).enumerated() {
+                if let v = HIDReportDescriptorParser.extractValue(for: bElem, payload: payload), v != 0 {
+                    buttons |= (1 << UInt64(idx))
+                }
+            }
+            return WheelInputSample(
+                steering: steer,
+                throttle: pedals.throttle,
+                brake: pedals.brake,
+                clutch: pedals.clutch,
+                buttons: buttons
+            )
         }
-        let steer = HIDReportDescriptorParser.normalize(rawSteer, element: steerElem, signed: true)
-        var throttle = 0.0
-        var brake = 0.0
-        var clutch = 0.0
-        if let thElem = layout.throttleElement,
-           let rawTh = HIDReportDescriptorParser.extractValue(for: thElem, payload: payload) {
-            throttle = HIDReportDescriptorParser.normalize(rawTh, element: thElem, signed: false)
+
+        // Raw fallback for Logitech G920 / G923 when descriptor elements lack bit offsets
+        if isLogi && payload.count >= 7 {
+            let buttons: UInt64
+            let rawSteer: UInt16
+            let pedals: (throttle: Double, brake: Double, clutch: Double)
+            if payload.count >= 10 {
+                buttons = UInt64(payload[0] >> 4)
+                    | (UInt64(payload[1]) << 4)
+                    | (UInt64(payload[2]) << 12)
+                    | (UInt64(payload[3]) << 20)
+                rawSteer = UInt16(payload[4]) | (UInt16(payload[5]) << 8)
+                pedals = HIDReportDescriptorParser.resolveRawPedalBytes(
+                    axisY: payload[6],
+                    axisRz: payload[7],
+                    axisClutch: payload.count >= 9 ? payload[8] : nil,
+                    settings: currentPedalSettings,
+                    isLogitechDevice: true
+                )
+            } else {
+                buttons = UInt64(payload[0] >> 4) | (UInt64(payload[1]) << 4) | (UInt64(payload[2]) << 12)
+                rawSteer = UInt16(payload[3]) | (UInt16(payload[4]) << 8)
+                pedals = HIDReportDescriptorParser.resolveRawPedalBytes(
+                    axisY: payload[5],
+                    axisRz: payload[6],
+                    axisClutch: payload.count >= 8 ? payload[7] : nil,
+                    settings: currentPedalSettings,
+                    isLogitechDevice: true
+                )
+            }
+            let steer = clamp((Double(rawSteer) - 32767.5) / 32767.5, -1, 1)
+            return WheelInputSample(
+                steering: steer,
+                throttle: pedals.throttle,
+                brake: pedals.brake,
+                clutch: pedals.clutch,
+                buttons: buttons
+            )
         }
-        if let brElem = layout.brakeElement,
-           let rawBr = HIDReportDescriptorParser.extractValue(for: brElem, payload: payload) {
-            brake = HIDReportDescriptorParser.normalize(rawBr, element: brElem, signed: false)
-        }
-        if let clElem = layout.clutchElement,
-           let rawCl = HIDReportDescriptorParser.extractValue(for: clElem, payload: payload) {
-            clutch = HIDReportDescriptorParser.normalize(rawCl, element: clElem, signed: false)
-        }
-        return WheelInputSample(steering: steer, throttle: throttle, brake: brake, clutch: clutch, buttons: 0)
+
+        return nil
     }
 
     public func shutdown() {}

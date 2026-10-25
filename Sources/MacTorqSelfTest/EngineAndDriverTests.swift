@@ -95,6 +95,107 @@ let engineAndDriverSuites: [TestSuite] = [
             let satUndersteer = abs(engineHigh.process(telemetry: highSlipSnap, wheel: wheel, preset: preset, dt: 0.02, telemetryFresh: true).aligningTorque)
             t.expect(satUndersteer < satNormal, "understeer should lighten SAT (\(satUndersteer) < \(satNormal))")
         },
+        test("Assetto Corsa shared memory (acpmf_physics, acpmf_graphics, acpmf_static) and BeamNG UDP telemetry") { t in
+            let fm = FileManager.default
+            let shmDir = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("mactorq-ac-shm-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: shmDir) }
+
+            let reader = AssettoCorsaSharedMemoryReader(directory: shmDir)
+            var phys = ACPhysicsPage()
+            phys.packetId = 42
+            phys.gas = 0.85
+            phys.brake = 0.1
+            phys.gear = 5 // 4th forward gear in AC (0=R, 1=N, 2=1st...)
+            phys.rpms = 8100
+            phys.steerAngle = 0.22
+            phys.speedKmh = 188
+            phys.accG = SIMD3<Float>(1.65, 1.0, 0.55)
+            phys.wheelLoad = SIMD4<Float>(3100, 3100, 3500, 3500)
+            phys.wheelSlip = SIMD4<Float>(0.04, 0.04, 0.18, 0.18)
+            phys.wheelAngularSpeed = SIMD4<Float>(155, 155, 158, 158)
+            phys.suspensionTravel = SIMD4<Float>(0.04, 0.04, 0.05, 0.05)
+            phys.kerbVibration = 0.25
+
+            var gfx = ACGraphicsPage()
+            gfx.packetId = 10
+            gfx.status = .live
+
+            var st = ACStaticPage()
+            st.maxRpm = 8600
+
+            try reader.writePages(physics: phys, graphics: gfx, staticPage: st)
+            let telState = TelemetryState()
+            let nowNs: UInt64 = 2_000_000_000
+            t.expect(reader.poll(into: telState, nowNs: nowNs))
+            let acSnap = telState.snapshot()
+            t.equal(acSnap.carTelemetry.speedKph, 188)
+            t.equal(acSnap.carTelemetry.gear, 4)
+            t.equal(acSnap.carTelemetry.engineRPM, 8100)
+            t.equal(acSnap.carStatus.maxRPM, 8600)
+            t.expect(abs(acSnap.motion.gForceLateral - 1.65) < 0.001)
+            t.expect(abs(acSnap.motionEx.wheelLatForce[F1Wheel.frontLeft]) > 500)
+
+            // BeamNG.drive MotionSim (BNG1) + OutGauge UDP round-trip
+            var bm = BeamNGMotionPacket()
+            bm.velocity = SIMD3<Float>(0, 45.0, 0) // 162 km/h
+            bm.acceleration = SIMD3<Float>(14.71, 4.9, 9.81) // ~1.5G lat, ~0.5G long
+            let bmBytes = BeamNGTelemetryParser.encodeMotion(bm)
+            let parsedBM = try BeamNGTelemetryParser.parse(bmBytes)
+            telState.ingestBeamNG(parsedBM, nowNs: nowNs + 5_000_000)
+
+            var og = BeamNGOutGaugePacket()
+            og.gear = 4 // 3rd forward gear
+            og.speedMps = 45.0
+            og.rpm = 6800
+            og.throttle = 0.9
+            og.brake = 0.0
+            og.showLights = BeamNGOutGaugePacket.dlTC
+            let ogBytes = BeamNGTelemetryParser.encodeOutGauge(og)
+            let parsedOG = try BeamNGTelemetryParser.parse(ogBytes)
+            telState.ingestBeamNG(parsedOG, nowNs: nowNs + 6_000_000)
+
+            let beamSnap = telState.snapshot()
+            t.equal(beamSnap.carTelemetry.speedKph, 162)
+            t.equal(beamSnap.carTelemetry.gear, 3)
+            t.equal(beamSnap.carTelemetry.engineRPM, 6800)
+            t.equal(beamSnap.carStatus.tractionControl, 1)
+            t.expect(beamSnap.motion.gForceLateral > 1.4)
+        },
+        test("evaluateResponseCurve and UpdateChecker semantic version comparison") { t in
+            var preset = FactoryPresets.generic
+            preset.telemetryForce.responseCurveGamma = 0.75
+            preset.telemetryForce.aligningTorqueGain = 1.0
+            preset.output.masterGain = 0.9
+            preset.output.torqueCeiling = 0.8
+            preset.output.softKnee = 0.85
+
+            let zeroEval = HapticsEngine.evaluateResponseCurve(input: 0, preset: preset)
+            t.equal(zeroEval.limited, 0)
+            let midEval = HapticsEngine.evaluateResponseCurve(input: 0.5, preset: preset)
+            t.expect(midEval.limited > 0.4 && midEval.limited <= 0.8)
+            let maxEval = HapticsEngine.evaluateResponseCurve(input: 1.0, preset: preset)
+            t.expect(maxEval.limited <= 0.8 + 1e-6)
+            t.expect(maxEval.clipped)
+
+            // UpdateChecker version comparison & JSON decoding
+            t.expect(MacTorqVersion.isNewer(remoteTag: "v1.2.0", than: "1.1.0"))
+            t.expect(!MacTorqVersion.isNewer(remoteTag: "v1.1.0", than: "1.1.0"))
+            t.expect(!MacTorqVersion.isNewer(remoteTag: "v1.0.0", than: "1.1.0"))
+
+            let releaseJSON = Data("""
+            {
+              "tag_name": "v1.2.0",
+              "name": "MacTorq v1.2.0",
+              "html_url": "https://github.com/Alivavi0054/MacTorq/releases/tag/v1.2.0",
+              "body": "Release notes"
+            }
+            """.utf8)
+            let info = try UpdateChecker.parseReleaseData(releaseJSON, currentVersion: "1.1.0")
+            t.expect(info.isUpdateAvailable)
+            t.equal(info.latestVersion, "1.2.0")
+            t.equal(info.tagName, "v1.2.0")
+        },
     ]),
     TestSuite("Devices.DriversAndDescriptors", [
         test("HIDReportDescriptorParser parses steering axis and PID constant force report") { t in
@@ -150,12 +251,123 @@ let engineAndDriverSuites: [TestSuite] = [
             // Verify LED bar command 0xF8 0x12 0x07 (3 of 5 LEDs)
             t.expect(mock.writes.contains { $0.bytes == [0xF8, 0x12, 0x07, 0x00, 0x00, 0x00, 0x00] })
 
-            // Decode standard G29 input report
+            // Decode standard 8-byte classic G29/G27 input report
             let report: [UInt8] = [0x08, 0x01, 0x00, 0x00, 0x80, 0x00, 0xFF, 0x80]
             let sample = try t.unwrap(report.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
             t.near(sample.steering, 0, tolerance: 0.001)
             t.near(sample.throttle, 1.0, tolerance: 0.001)
             t.near(sample.brake, 0.0, tolerance: 0.001)
+
+            // Decode extended 11-byte G29 native input report (4 button bytes + 16-bit steer + Y/Rz/Clutch)
+            // Unpressed pedals (0xFF) must read 0.0 (0%) by default
+            let restingG29: [UInt8] = [0x08, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x00, 0x00]
+            let restingSample = try t.unwrap(restingG29.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
+            t.near(restingSample.steering, 0.0, tolerance: 0.001)
+            t.near(restingSample.throttle, 0.0, tolerance: 0.001)
+            t.near(restingSample.brake, 0.0, tolerance: 0.001)
+            t.near(restingSample.clutch, 0.0, tolerance: 0.001)
+        },
+        test("Logitech G29 and G920 HID descriptors map Y->Throttle, Rz->Brake, X/Slider->Clutch with 0% unpressed") { t in
+            // Logitech G29 / G920 HID Report Descriptor:
+            // - Steering: 16-bit Generic Desktop X (0x30), Logical 0..65535 (encoded via 0x26 0xFF 0xFF)
+            // - Throttle: 8-bit Generic Desktop Y (0x31), Logical 0..255 (encoded via 0x25 0xFF)
+            // -Clutch (Slider / secondary X): 8-bit Generic Desktop Slider (0x36) / X (0x30), Logical 0..255
+            // - Brake: 8-bit Generic Desktop Rz (0x35), Logical 0..255
+            let logitechDescriptor: [UInt8] = [
+                0x05, 0x01,       // Usage Page (Generic Desktop)
+                0x09, 0x04,       // Usage (Joystick)
+                0xA1, 0x01,       // Collection (Application)
+                0x09, 0x30,       //   Usage (X - Steering)
+                0x15, 0x00,       //   Logical Minimum (0)
+                0x26, 0xFF, 0xFF, //   Logical Maximum (65535)
+                0x75, 0x10,       //   Report Size (16)
+                0x95, 0x01,       //   Report Count (1)
+                0x81, 0x02,       //   Input (Data,Var,Abs)
+                0x09, 0x31,       //   Usage (Y - Throttle / Gas)
+                0x09, 0x36,       //   Usage (Slider - Clutch)
+                0x09, 0x35,       //   Usage (Rz - Brake)
+                0x15, 0x00,       //   Logical Minimum (0)
+                0x25, 0xFF,       //   Logical Maximum (255)
+                0x75, 0x08,       //   Report Size (8)
+                0x95, 0x03,       //   Report Count (3)
+                0x81, 0x02,       //   Input (Data,Var,Abs)
+                0xC0,             // End Collection
+            ]
+
+            let elements = HIDReportDescriptorParser.parse(bytes: logitechDescriptor)
+            let layout = HIDReportDescriptorParser.analyze(elements: elements)
+            t.equal(layout.steeringElement?.usage, HIDUsage.gdX)
+            t.equal(layout.steeringElement?.logicalMax, 65_535)
+            t.equal(layout.throttleElement?.usage, HIDUsage.gdY)
+            t.equal(layout.throttleElement?.logicalMax, 255)
+            t.equal(layout.brakeElement?.usage, HIDUsage.gdRz)
+            t.equal(layout.brakeElement?.logicalMax, 255)
+            t.equal(layout.clutchElement?.usage, HIDUsage.gdSlider)
+            t.equal(layout.clutchElement?.logicalMax, 255)
+
+            // Test with both G29 (LogitechClassicDriver) and G920 (InputOnlyWheelDriver)
+            let g29 = try t.unwrap(WheelCatalog.model(id: "logitech.g29"))
+            let g29Transport = MockHIDTransport(
+                info: HIDDeviceInfo(registryID: 10, vendorID: g29.vendorID, productID: 0xC24F, product: "G29"),
+                elements: elements
+            )
+            let g29Driver = LogitechClassicDriver(model: g29, transport: g29Transport)
+
+            let g920 = try t.unwrap(WheelCatalog.model(id: "logitech.g920"))
+            let g920Transport = MockHIDTransport(
+                info: HIDDeviceInfo(registryID: 11, vendorID: g920.vendorID, productID: 0xC262, product: "G920"),
+                elements: elements
+            )
+            let g920Driver = HIDDeviceManager.makeDriver(model: g920, transport: g920Transport)
+
+            for drv in [g29Driver as WheelDriver, g920Driver] {
+                // 1. All pedals unpressed (raw = 0xFF): must be 0% (0.0), not inverted
+                let unpressed: [UInt8] = [0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x00, 0x00]
+                let s0 = try t.unwrap(unpressed.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
+                t.near(s0.throttle, 0.0, tolerance: 0.001, "\(drv.model.name) unpressed throttle")
+                t.near(s0.brake, 0.0, tolerance: 0.001, "\(drv.model.name) unpressed brake")
+                t.near(s0.clutch, 0.0, tolerance: 0.001, "\(drv.model.name) unpressed clutch")
+
+                // 2. Press ONLY Throttle (Axis.Y = byte 2 -> 0x00): throttle = 1.0, brake = 0.0, clutch = 0.0
+                let throttleOnly: [UInt8] = [0x00, 0x80, 0x00, 0xFF, 0xFF, 0x00, 0x00]
+                let sTh = try t.unwrap(throttleOnly.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
+                t.near(sTh.throttle, 1.0, tolerance: 0.001, "\(drv.model.name) full throttle")
+                t.near(sTh.brake, 0.0, tolerance: 0.001, "\(drv.model.name) brake while pressing throttle")
+                t.near(sTh.clutch, 0.0, tolerance: 0.001, "\(drv.model.name) clutch while pressing throttle")
+
+                // 3. Press ONLY Brake (Axis.Rz = byte 4 -> 0x00): brake = 1.0, throttle = 0.0, clutch = 0.0
+                let brakeOnly: [UInt8] = [0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x00]
+                let sBr = try t.unwrap(brakeOnly.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
+                t.near(sBr.throttle, 0.0, tolerance: 0.001, "\(drv.model.name) throttle while pressing brake")
+                t.near(sBr.brake, 1.0, tolerance: 0.001, "\(drv.model.name) full brake")
+                t.near(sBr.clutch, 0.0, tolerance: 0.001, "\(drv.model.name) clutch while pressing brake")
+
+                // 4. Press ONLY Clutch (Axis.Slider = byte 3 -> 0x00): clutch = 1.0, throttle = 0.0, brake = 0.0
+                let clutchOnly: [UInt8] = [0x00, 0x80, 0xFF, 0x00, 0xFF, 0x00, 0x00]
+                let sCl = try t.unwrap(clutchOnly.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
+                t.near(sCl.throttle, 0.0, tolerance: 0.001, "\(drv.model.name) throttle while pressing clutch")
+                t.near(sCl.brake, 0.0, tolerance: 0.001, "\(drv.model.name) brake while pressing clutch")
+                t.near(sCl.clutch, 1.0, tolerance: 0.001, "\(drv.model.name) full clutch")
+            }
+
+            // 5. Verify custom PedalSettings axis swap & inversion override
+            var customPedals = PedalSettings(
+                profile: .custom,
+                throttleSource: .axisRz,
+                brakeSource: .axisY,
+                clutchSource: .axisSlider,
+                invertThrottle: false,
+                invertBrake: false,
+                invertClutch: true
+            )
+            customPedals.minDeadzone = 0.05
+            g29Driver.setPedalSettings(customPedals)
+            // Byte 4 (Rz) = 0x00 -> now mapped to Throttle (1.0); Byte 3 (Slider) = 0xFF (unpressed 0.0) -> inverted to 1.0
+            let customReport: [UInt8] = [0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x00]
+            let sCustom = try t.unwrap(customReport.withUnsafeBytes { g29Driver.decodeInput(reportID: 0, bytes: $0) })
+            t.near(sCustom.throttle, 1.0, tolerance: 0.001)
+            t.near(sCustom.brake, 0.0, tolerance: 0.001)
+            t.near(sCustom.clutch, 1.0, tolerance: 0.001)
         },
         test("HIDPIDDriver encodes 16-bit constant force output reports") { t in
             let moza = try t.unwrap(WheelCatalog.model(id: "moza.r9"))
@@ -213,6 +425,46 @@ let engineAndDriverSuites: [TestSuite] = [
             t.expect(!uninstalled.dllOverrideConfigured)
             let restoredText = try String(contentsOf: origDLL, encoding: .utf8)
             t.equal(restoredText, "WINE_BUILTIN_DINPUT8")
+        },
+        test("persists custom bottles directory in UserDefaults and recursively discovers drive_c, c_drive, and system.reg bottles") { t in
+            let fm = FileManager.default
+            let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("mactorq-custom-bottles-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: tempRoot) }
+
+            let suiteName = "app.mactorq.test.\(UUID().uuidString)"
+            let defaults = try t.unwrap(UserDefaults(suiteName: suiteName))
+            defer { defaults.removePersistentDomain(forName: suiteName) }
+
+            // Create nested bottles using drive_c, c_drive, and system.reg
+            let bottleA = tempRoot.appendingPathComponent("Nested/Group1/BottleDriveC", isDirectory: true)
+            try fm.createDirectory(at: bottleA.appendingPathComponent("drive_c/windows/system32"), withIntermediateDirectories: true)
+
+            let bottleB = tempRoot.appendingPathComponent("Nested/Group2/BottleCDrive", isDirectory: true)
+            try fm.createDirectory(at: bottleB.appendingPathComponent("c_drive/windows/system32"), withIntermediateDirectories: true)
+
+            let bottleC = tempRoot.appendingPathComponent("Deep/Sub/BottleSystemReg", isDirectory: true)
+            try fm.createDirectory(at: bottleC, withIntermediateDirectories: true)
+            try Data("WINE REGISTRY Version 2\n".utf8).write(to: bottleC.appendingPathComponent("system.reg"))
+
+            let mgr1 = CrossOverManager(userDefaults: defaults)
+            t.expect(!mgr1.hasCustomBottlesDirectory)
+            mgr1.setCustomBottlesDirectory(tempRoot)
+            t.expect(mgr1.hasCustomBottlesDirectory)
+            t.equal(mgr1.bottlesDirectory.standardizedFileURL.path, tempRoot.standardizedFileURL.path)
+
+            // New manager instance remembers the custom path from UserDefaults
+            let mgr2 = CrossOverManager(userDefaults: defaults)
+            t.expect(mgr2.hasCustomBottlesDirectory)
+            t.equal(mgr2.bottlesDirectory.standardizedFileURL.path, tempRoot.standardizedFileURL.path)
+
+            let found = mgr2.discoverBottles()
+            t.equal(found.map(\.name), ["BottleCDrive", "BottleDriveC", "BottleSystemReg"])
+
+            // Reset to default clears UserDefaults and reverts to defaultBottlesDirectory
+            mgr2.resetBottlesDirectoryToDefault()
+            t.expect(!mgr2.hasCustomBottlesDirectory)
+            t.expect(defaults.string(forKey: CrossOverManager.customBottlesDirectoryDefaultsKey) == nil)
         },
     ]),
     TestSuite("Engine.Pipeline", [

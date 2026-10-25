@@ -60,6 +60,7 @@ public struct ForceTelemetrySample: Sendable, Equatable, Identifiable {
 public struct FFBEngineSnapshot: Sendable, Equatable {
     public var isRunning: Bool = false
     public var demoModeActive: Bool = false
+    public var selectedGame: TelemetryGame = .f1_25
     public var updateRateHz: Double = 500
     public var activeWheelModel: WheelModel = WheelCatalog.simulated
     public var activeWheelCapabilities: WheelCapabilities = WheelCapabilities()
@@ -94,8 +95,10 @@ public struct FFBEngineSnapshot: Sendable, Equatable {
 
 /// Configuration for `FFBEngine`.
 public struct FFBEngineConfiguration: Sendable, Equatable, Codable {
+    public var selectedGame: TelemetryGame = .f1_25
     public var telemetryPort: UInt16 = F1TelemetryParser.defaultPort
     public var telemetryBindAddress: String = "0.0.0.0"
+    public var beamNGPort: UInt16 = BeamNGTelemetryParser.defaultPort
     public var bridgePort: UInt16 = BridgeProtocol.defaultPort
     public var bridgeBindAddress: String = "127.0.0.1"
     public var telemetryForwardHost: String?
@@ -106,8 +109,8 @@ public struct FFBEngineConfiguration: Sendable, Equatable, Codable {
     public init() {}
 }
 
-/// Real-time Force Feedback coordinator joining F1 25 UDP telemetry, CrossOver DirectInput 8 bridge UDP,
-/// `HapticsEngine`, `TorqueLimiter`, `PresetStore`, and USB HID `WheelDriver`s.
+/// Real-time Force Feedback coordinator joining F1 25 / Assetto Corsa / BeamNG.drive telemetry,
+/// CrossOver DirectInput 8 bridge UDP, `HapticsEngine`, `TorqueLimiter`, `PresetStore`, and USB HID `WheelDriver`s.
 public final class FFBEngine: @unchecked Sendable {
     public static let historyCapacity = 240
 
@@ -115,6 +118,7 @@ public final class FFBEngine: @unchecked Sendable {
     public let presetStore: PresetStore
     public let telemetryState = TelemetryState()
     public let effectStore = DIEffectStore()
+    public let assettoCorsaReader: AssettoCorsaSharedMemoryReader
 
     private struct RenderContext: Sendable {
         var config: FFBEngineConfiguration
@@ -129,6 +133,7 @@ public final class FFBEngine: @unchecked Sendable {
         var lastLimiterOut = LimiterOutput(command: 0, requested: 0, clipped: false)
         var lastLEDUpdateNs: UInt64 = 0
         var lastHistoryRecordNs: UInt64 = 0
+        var lastACPollNs: UInt64 = 0
         var nextSampleID: UInt64 = 1
         var history: [ForceTelemetrySample] = []
         var demoModeActive: Bool = false
@@ -141,6 +146,7 @@ public final class FFBEngine: @unchecked Sendable {
 
     private var realtimeLoop: RealtimeLoop?
     private var telemetryReceiver: UDPReceiver?
+    private var beamNGReceiver: UDPReceiver?
     private var bridgeReceiver: UDPReceiver?
     private var telemetryForwarder: UDPSender?
 
@@ -148,10 +154,12 @@ public final class FFBEngine: @unchecked Sendable {
         configuration: FFBEngineConfiguration = FFBEngineConfiguration(),
         deviceManager: HIDDeviceManager = HIDDeviceManager(),
         presetStore: PresetStore = PresetStore(),
+        assettoCorsaReader: AssettoCorsaSharedMemoryReader = AssettoCorsaSharedMemoryReader(),
         initialDriver: WheelDriver? = nil
     ) {
         self.deviceManager = deviceManager
         self.presetStore = presetStore
+        self.assettoCorsaReader = assettoCorsaReader
         let defaultPreset = presetStore.defaultPreset(forWheel: initialDriver?.model.id ?? "generic")
         let ctx = RenderContext(
             config: configuration,
@@ -162,6 +170,7 @@ public final class FFBEngine: @unchecked Sendable {
         self.renderLock = Locked(ctx)
 
         let driver = initialDriver ?? SimulatedWheelDriver()
+        driver.setPedalSettings(defaultPreset.pedals)
         self.driverLock.set(driver)
         bindDriverInput(driver)
     }
@@ -183,6 +192,22 @@ public final class FFBEngine: @unchecked Sendable {
         renderLock.withLock { $0.config }
     }
 
+    public var activeGame: TelemetryGame {
+        get { renderLock.withLock { $0.config.selectedGame } }
+        set { setTelemetryGame(newValue) }
+    }
+
+    /// Switches the active telemetry game source (*F1 25*, *Assetto Corsa*, or *BeamNG.drive*).
+    public func setTelemetryGame(_ game: TelemetryGame) {
+        renderLock.withLock { ctx in
+            ctx.config.selectedGame = game
+            ctx.lastACPollNs = 0
+        }
+        telemetryState.reset()
+        assettoCorsaReader.reset()
+        logNotice(.telemetry, "Switched active telemetry source to \(game.displayName) (\(game.transportSummary))")
+    }
+
     public var isDemoModeActive: Bool {
         get { renderLock.withLock { $0.demoModeActive } }
         set {
@@ -202,6 +227,7 @@ public final class FFBEngine: @unchecked Sendable {
             ctx.preset = validated
             ctx.limiter.settings = validated.limiterSettings
         }
+        driver.setPedalSettings(validated.pedals)
         if driver.capabilities.canSetRange {
             try? driver.setRotationRange(validated.steering.rotationDegrees)
         }
@@ -224,11 +250,12 @@ public final class FFBEngine: @unchecked Sendable {
             logWarning(.hid, "Failed to initialize \(newDriver.model.displayName): \(error)")
         }
 
-        let rotation = renderLock.withLock { ctx -> Double in
+        let (rotation, pedals) = renderLock.withLock { ctx -> (Double, PedalSettings) in
             ctx.wheelEstimator.reset()
             ctx.preset = ctx.preset.validated(maxRotation: newDriver.capabilities.maxRotationDegrees)
-            return ctx.preset.steering.rotationDegrees
+            return (ctx.preset.steering.rotationDegrees, ctx.preset.pedals)
         }
+        newDriver.setPedalSettings(pedals)
         if newDriver.capabilities.canSetRange {
             try? newDriver.setRotationRange(rotation)
         }
@@ -297,6 +324,21 @@ public final class FFBEngine: @unchecked Sendable {
                 logWarning(.telemetry, "Telemetry UDP bind warning: \(error)")
             }
 
+            let beamReceiver = UDPReceiver(
+                port: cfg.beamNGPort,
+                bindAddress: cfg.telemetryBindAddress,
+                name: "app.mactorq.udp.beamng"
+            ) { [weak self] datagram, nowNs in
+                self?.handleBeamNGDatagram(datagram, nowNs: nowNs)
+            }
+            do {
+                try beamReceiver.start()
+                beamNGReceiver = beamReceiver
+                logInfo(.telemetry, "Listening for BeamNG.drive UDP telemetry on \(cfg.telemetryBindAddress):\(cfg.beamNGPort)")
+            } catch {
+                logWarning(.telemetry, "BeamNG UDP bind warning: \(error)")
+            }
+
             let brReceiver = UDPReceiver(
                 port: cfg.bridgePort,
                 bindAddress: cfg.bridgeBindAddress,
@@ -337,6 +379,8 @@ public final class FFBEngine: @unchecked Sendable {
         realtimeLoop = nil
         telemetryReceiver?.stop()
         telemetryReceiver = nil
+        beamNGReceiver?.stop()
+        beamNGReceiver = nil
         bridgeReceiver?.stop()
         bridgeReceiver = nil
         telemetryForwarder = nil
@@ -372,8 +416,18 @@ public final class FFBEngine: @unchecked Sendable {
         if let fwd = telemetryForwarder {
             _ = fwd.send(datagram)
         }
-        guard let packet = try? F1TelemetryParser.parse(datagram) else { return }
-        telemetryState.ingest(packet, nowNs: nowNs)
+        if let packet = try? F1TelemetryParser.parse(datagram) {
+            telemetryState.ingest(packet, nowNs: nowNs)
+            return
+        }
+        if let beamPacket = try? BeamNGTelemetryParser.parse(datagram) {
+            telemetryState.ingestBeamNG(beamPacket, nowNs: nowNs)
+        }
+    }
+
+    public func handleBeamNGDatagram(_ datagram: UnsafeRawBufferPointer, nowNs: UInt64 = MonotonicClock.nanoseconds()) {
+        guard let packet = try? BeamNGTelemetryParser.parse(datagram) else { return }
+        telemetryState.ingestBeamNG(packet, nowNs: nowNs)
     }
 
     public func handleBridgeDatagram(_ datagram: UnsafeRawBufferPointer, nowNs: UInt64 = MonotonicClock.nanoseconds()) {
@@ -501,6 +555,19 @@ public final class FFBEngine: @unchecked Sendable {
             }
         }
 
+        // If Assetto Corsa mode is selected (and not in synthetic demo mode), poll shared memory at ~250 Hz
+        let shouldPollAC = renderLock.withLock { ctx -> Bool in
+            guard ctx.config.selectedGame == .assettoCorsa, !ctx.demoModeActive else { return false }
+            if nowNs &- ctx.lastACPollNs >= 4_000_000 {
+                ctx.lastACPollNs = nowNs
+                return true
+            }
+            return false
+        }
+        if shouldPollAC {
+            _ = assettoCorsaReader.poll(into: telemetryState, nowNs: nowNs)
+        }
+
         let telSnap = telemetryState.snapshot()
         let telFresh = telSnap.isFresh(nowNs: nowNs, timeoutMs: 350)
 
@@ -621,11 +688,13 @@ public final class FFBEngine: @unchecked Sendable {
         snap.telemetry = tel
         snap.telemetryFresh = telFresh
         snap.loopStats = realtimeLoop?.stats() ?? RealtimeLoopStats()
-        snap.telemetryUDPStats = telemetryReceiver?.stats() ?? UDPReceiverStats()
+        let activeTelReceiver = (activeGame == .beamNG) ? (beamNGReceiver ?? telemetryReceiver) : telemetryReceiver
+        snap.telemetryUDPStats = activeTelReceiver?.stats() ?? UDPReceiverStats()
         snap.bridgeUDPStats = bridgeReceiver?.stats() ?? UDPReceiverStats()
 
         renderLock.withLock { ctx in
             snap.demoModeActive = ctx.demoModeActive
+            snap.selectedGame = ctx.config.selectedGame
             snap.updateRateHz = realtimeLoop?.rateHz ?? ctx.config.targetRateHz
             snap.activePreset = ctx.preset
             snap.wheelState = ctx.wheelEstimator.state

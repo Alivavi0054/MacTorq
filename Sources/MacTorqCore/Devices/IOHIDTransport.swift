@@ -163,8 +163,8 @@ public final class IOHIDTransport: HIDTransport, @unchecked Sendable {
         guard let cfArray = IOHIDDeviceCopyMatchingElements(device, nil, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] else {
             return []
         }
-        var result: [HIDElementInfo] = []
-        result.reserveCapacity(cfArray.count)
+        var rawElements: [HIDElementInfo] = []
+        rawElements.reserveCapacity(cfArray.count)
         for elem in cfArray {
             let kind: HIDElementInfo.Kind
             switch IOHIDElementGetType(elem) {
@@ -181,17 +181,23 @@ public final class IOHIDTransport: HIDTransport, @unchecked Sendable {
             }
             let parent = IOHIDElementGetParent(elem)
             let parentCookie = parent.map { UInt32(IOHIDElementGetCookie($0)) } ?? 0
-            result.append(
+            let reportSize = IOHIDElementGetReportSize(elem)
+            let logicalMin = IOHIDElementGetLogicalMin(elem)
+            var logicalMax = IOHIDElementGetLogicalMax(elem)
+            if logicalMin >= 0 && logicalMax < logicalMin && reportSize > 0 && reportSize <= 31 {
+                logicalMax = (1 << Int(reportSize)) - 1
+            }
+            rawElements.append(
                 HIDElementInfo(
                     cookie: UInt32(IOHIDElementGetCookie(elem)),
                     kind: kind,
                     usagePage: IOHIDElementGetUsagePage(elem),
                     usage: IOHIDElementGetUsage(elem),
                     reportID: IOHIDElementGetReportID(elem),
-                    reportSize: IOHIDElementGetReportSize(elem),
+                    reportSize: reportSize,
                     reportCount: IOHIDElementGetReportCount(elem),
-                    logicalMin: IOHIDElementGetLogicalMin(elem),
-                    logicalMax: IOHIDElementGetLogicalMax(elem),
+                    logicalMin: logicalMin,
+                    logicalMax: logicalMax,
                     physicalMin: IOHIDElementGetPhysicalMin(elem),
                     physicalMax: IOHIDElementGetPhysicalMax(elem),
                     unitExponent: Int(Int32(bitPattern: IOHIDElementGetUnitExponent(elem))),
@@ -200,6 +206,21 @@ public final class IOHIDTransport: HIDTransport, @unchecked Sendable {
                 )
             )
         }
-        return result
+        // Sort by cookie (descriptor order) and compute sequential bit offsets for leaf items
+        rawElements.sort { $0.cookie < $1.cookie }
+        struct OffsetKey: Hashable {
+            var kind: HIDElementInfo.Kind
+            var reportID: UInt32
+        }
+        var bitOffsets: [OffsetKey: Int] = [:]
+        for idx in rawElements.indices {
+            let elem = rawElements[idx]
+            guard elem.kind != .collection, elem.reportCount == 1, elem.reportSize > 0 else { continue }
+            let key = OffsetKey(kind: elem.kind, reportID: elem.reportID)
+            let cur = bitOffsets[key, default: 0]
+            rawElements[idx].bitOffset = cur
+            bitOffsets[key] = cur + Int(elem.reportSize)
+        }
+        return rawElements
     }
 }

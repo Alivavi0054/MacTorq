@@ -21,6 +21,7 @@ public enum FactoryPresets {
                        isFactory: true,
                        notes: "Gear-driven: minimum force hides the gear deadband, damping smooths the rattle.")
         p.steering.rotationDegrees = 360
+        p.pedals = .logitechG29G920
         p.output.masterGain = 0.9
         p.output.minimumForce = 0.06
         p.output.slewRatePerSecond = 40

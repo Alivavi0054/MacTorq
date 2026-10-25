@@ -148,6 +148,9 @@ public protocol WheelDriver: AnyObject, Sendable {
     /// Decodes an input report into a normalised sample, or nil if the report is not the main input report.
     func decodeInput(reportID: UInt32, bytes: UnsafeRawBufferPointer) -> WheelInputSample?
 
+    /// Updates the pedal axis mapping, polarity, and calibration profile used when decoding input reports.
+    func setPedalSettings(_ settings: PedalSettings)
+
     /// Zeroes force and restores a safe idle state (autocenter on, LEDs off).
     func shutdown()
 
@@ -157,6 +160,7 @@ public protocol WheelDriver: AnyObject, Sendable {
 
 extension WheelDriver {
     public var preferredUpdateRateHz: Double { capabilities.maxUpdateRateHz }
+    public func setPedalSettings(_ settings: PedalSettings) {}
 }
 
 /// Records every report written; returns scripted responses for `getReport`. Used by tests and

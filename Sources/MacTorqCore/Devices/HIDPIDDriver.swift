@@ -12,6 +12,7 @@ public final class HIDPIDDriver: WheelDriver, @unchecked Sendable {
     public let layout: HIDPIDDescriptorLayout
 
     private let effectBlockIndex: UInt8 = 1
+    private let pedalSettingsLock = Locked(PedalSettings())
 
     public init(model: WheelModel, transport: HIDTransport) {
         self.model = model
@@ -94,6 +95,10 @@ public final class HIDPIDDriver: WheelDriver, @unchecked Sendable {
         // Standard USB HID PID does not define rev LEDs.
     }
 
+    public func setPedalSettings(_ settings: PedalSettings) {
+        pedalSettingsLock.set(settings)
+    }
+
     public func decodeInput(reportID: UInt32, bytes: UnsafeRawBufferPointer) -> WheelInputSample? {
         guard !bytes.isEmpty else { return nil }
         let payload: UnsafeRawBufferPointer
@@ -103,31 +108,34 @@ public final class HIDPIDDriver: WheelDriver, @unchecked Sendable {
             payload = bytes
         }
 
+        let currentPedalSettings = pedalSettingsLock.value
+        let isLogi = model.vendorID == WheelCatalog.logitechVID
+            || transport.info.vendorID == WheelCatalog.logitechVID
+            || model.id.hasPrefix("logitech.")
+
         if let steerElem = layout.steeringElement,
+           (steerElem.reportID == 0 || reportID == 0 || steerElem.reportID == reportID),
            let rawSteer = HIDReportDescriptorParser.extractValue(for: steerElem, payload: payload) {
             let steering = HIDReportDescriptorParser.normalize(rawSteer, element: steerElem, signed: true)
-            var throttle = 0.0
-            var brake = 0.0
-            var clutch = 0.0
-            if let thElem = layout.throttleElement,
-               let rawTh = HIDReportDescriptorParser.extractValue(for: thElem, payload: payload) {
-                throttle = HIDReportDescriptorParser.normalize(rawTh, element: thElem, signed: false)
-            }
-            if let brElem = layout.brakeElement,
-               let rawBr = HIDReportDescriptorParser.extractValue(for: brElem, payload: payload) {
-                brake = HIDReportDescriptorParser.normalize(rawBr, element: brElem, signed: false)
-            }
-            if let clElem = layout.clutchElement,
-               let rawCl = HIDReportDescriptorParser.extractValue(for: clElem, payload: payload) {
-                clutch = HIDReportDescriptorParser.normalize(rawCl, element: clElem, signed: false)
-            }
+            let pedals = HIDReportDescriptorParser.extractPedals(
+                layout: layout,
+                payload: payload,
+                settings: currentPedalSettings,
+                isLogitechDevice: isLogi
+            )
             var buttons: UInt64 = 0
             for (idx, bElem) in layout.buttonElements.prefix(64).enumerated() {
                 if let v = HIDReportDescriptorParser.extractValue(for: bElem, payload: payload), v != 0 {
                     buttons |= (1 << UInt64(idx))
                 }
             }
-            return WheelInputSample(steering: steering, throttle: throttle, brake: brake, clutch: clutch, buttons: buttons)
+            return WheelInputSample(
+                steering: steering,
+                throttle: pedals.throttle,
+                brake: pedals.brake,
+                clutch: pedals.clutch,
+                buttons: buttons
+            )
         }
 
         // Fallback for 16-bit signed steering in bytes 0..1 + optional 16-bit unsigned pedals

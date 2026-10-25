@@ -7,9 +7,9 @@ struct MacTorqApp: App {
     @StateObject private var vm = AppViewModel()
 
     var body: some Scene {
-        WindowGroup("MacTorq — F1 25 Force Feedback & Telemetry") {
+        WindowGroup("MacTorq v\(MacTorqVersion.current) — Multi-Sim Force Feedback & Telemetry") {
             MainContentView(vm: vm)
-                .frame(minWidth: 960, minHeight: 660)
+                .frame(minWidth: 980, minHeight: 680)
         }
         .commands {
             CommandMenu("Engine") {
@@ -28,6 +28,12 @@ struct MacTorqApp: App {
                     vm.rescanDevices()
                 }
                 .keyboardShortcut("r", modifiers: [.command])
+
+                Divider()
+                Button("Check for GitHub Updates...") {
+                    vm.checkForUpdates(silentIfCurrent: false)
+                }
+                .keyboardShortcut("u", modifiers: [.command])
             }
         }
     }
@@ -38,6 +44,30 @@ struct MainContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let update = vm.availableUpdate, update.isUpdateAvailable {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("Update Available: \(update.title) (\(update.tagName)) — You are running v\(update.currentVersion)")
+                        .font(.caption.bold())
+                    Spacer()
+                    Button("View Release on GitHub") {
+                        vm.openUpdateDownload(update)
+                    }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    Button("Dismiss") {
+                        vm.availableUpdate = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(0.14))
+            }
+
             if let banner = vm.statusBanner {
                 HStack {
                     Image(systemName: "info.circle.fill")

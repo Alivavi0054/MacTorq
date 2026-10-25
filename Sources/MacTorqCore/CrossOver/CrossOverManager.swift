@@ -51,12 +51,29 @@ public struct CrossOverBottle: Sendable, Equatable, Identifiable, Hashable {
 
 /// Discovers CrossOver bottles and installs/uninstalls the `MacTorqDI` `dinput8.dll` proxy and Wine registry overrides.
 public final class CrossOverManager: @unchecked Sendable {
-    public let bottlesDirectory: URL
+    public static let customBottlesDirectoryDefaultsKey = "MacTorq.CustomBottlesDirectoryPath"
+
+    private let explicitBaseDirectory: URL?
+    private let customDirectoryLock: Locked<URL?>
+    private let userDefaults: UserDefaults
+    private let persistToUserDefaults: Bool
     public let proxySearchDirectories: [URL]
 
+    /// Primary default CrossOver bottles directory (`~/Library/Application Support/CrossOver/Bottles`).
     public static var defaultBottlesDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/CrossOver/Bottles", isDirectory: true)
+    }
+
+    /// Secondary fallback CrossOver bottles directory (`~/Application Support/CrossOver/Bottles`).
+    public static var secondaryBottlesDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Application Support/CrossOver/Bottles", isDirectory: true)
+    }
+
+    /// Standard fallback search paths when no custom directory is configured.
+    public static var fallbackBottlesDirectories: [URL] {
+        [defaultBottlesDirectory, secondaryBottlesDirectory]
     }
 
     public static var defaultProxySearchDirectories: [URL] {
@@ -74,39 +91,184 @@ public final class CrossOverManager: @unchecked Sendable {
     }
 
     public init(
-        bottlesDirectory: URL = CrossOverManager.defaultBottlesDirectory,
+        bottlesDirectory: URL? = nil,
+        customBottlesDirectory: URL? = nil,
+        userDefaults: UserDefaults = .standard,
         proxySearchDirectories: [URL] = CrossOverManager.defaultProxySearchDirectories
     ) {
-        self.bottlesDirectory = bottlesDirectory
+        self.explicitBaseDirectory = bottlesDirectory
+        self.userDefaults = userDefaults
+        self.persistToUserDefaults = (bottlesDirectory == nil)
         self.proxySearchDirectories = proxySearchDirectories
+
+        if let customBottlesDirectory {
+            self.customDirectoryLock = Locked(customBottlesDirectory)
+            if persistToUserDefaults {
+                userDefaults.set(customBottlesDirectory.path, forKey: Self.customBottlesDirectoryDefaultsKey)
+            }
+        } else if bottlesDirectory == nil,
+                  let savedPath = userDefaults.string(forKey: Self.customBottlesDirectoryDefaultsKey),
+                  !savedPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = (savedPath as NSString).expandingTildeInPath
+            self.customDirectoryLock = Locked(URL(fileURLWithPath: expanded, isDirectory: true))
+        } else {
+            self.customDirectoryLock = Locked(nil)
+        }
     }
 
-    /// Scans `bottlesDirectory` and returns all valid Wine/CrossOver bottles.
-    public func discoverBottles() -> [CrossOverBottle] {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
-            at: bottlesDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
+    /// User-selected custom bottles directory, persisted in `UserDefaults` when non-nil.
+    public var customBottlesDirectory: URL? {
+        get { customDirectoryLock.value }
+        set { setCustomBottlesDirectory(newValue) }
+    }
+
+    /// True when a user-configured custom bottles directory is active.
+    public var hasCustomBottlesDirectory: Bool {
+        customDirectoryLock.value != nil
+    }
+
+    /// Currently active primary search directory (custom path if set, otherwise default CrossOver path).
+    public var bottlesDirectory: URL {
+        if let custom = customDirectoryLock.value {
+            return custom
         }
-        var bottles: [CrossOverBottle] = []
-        for url in entries {
-            let driveC = url.appendingPathComponent("drive_c", isDirectory: true)
-            var isDir: ObjCBool = false
-            if fm.fileExists(atPath: driveC.path, isDirectory: &isDir), isDir.boolValue {
-                bottles.append(inspectBottle(at: url))
+        if let explicitBaseDirectory {
+            return explicitBaseDirectory
+        }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: Self.defaultBottlesDirectory.path) {
+            return Self.defaultBottlesDirectory
+        }
+        if fm.fileExists(atPath: Self.secondaryBottlesDirectory.path) {
+            return Self.secondaryBottlesDirectory
+        }
+        return Self.defaultBottlesDirectory
+    }
+
+    /// Sets or clears the custom bottles directory and persists it to `UserDefaults`.
+    public func setCustomBottlesDirectory(_ url: URL?) {
+        let standardized = url?.standardizedFileURL
+        customDirectoryLock.set(standardized)
+        if persistToUserDefaults {
+            if let path = standardized?.path, !path.isEmpty {
+                userDefaults.set(path, forKey: Self.customBottlesDirectoryDefaultsKey)
+                logInfo(.crossover, "Set custom CrossOver bottles folder to \(path)")
+            } else {
+                userDefaults.removeObject(forKey: Self.customBottlesDirectoryDefaultsKey)
+                logInfo(.crossover, "Reset CrossOver bottles folder to default (\(Self.defaultBottlesDirectory.path))")
             }
         }
+    }
+
+    /// Clears any custom bottles path and reverts to the standard CrossOver bottles directories.
+    public func resetBottlesDirectoryToDefault() {
+        setCustomBottlesDirectory(nil)
+    }
+
+    /// Directories scanned by `discoverBottles()`.
+    public var activeSearchDirectories: [URL] {
+        if let custom = customDirectoryLock.value {
+            return [custom]
+        }
+        if let explicitBaseDirectory {
+            return [explicitBaseDirectory]
+        }
+        return Self.fallbackBottlesDirectories
+    }
+
+    /// Checks whether `url` is a valid Wine/CrossOver bottle root (contains `drive_c`, `c_drive`, or `system.reg`).
+    public static func isValidBottleDirectory(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        for driveName in ["drive_c", "c_drive"] {
+            var subDir: ObjCBool = false
+            let candidate = url.appendingPathComponent(driveName, isDirectory: true)
+            if fm.fileExists(atPath: candidate.path, isDirectory: &subDir), subDir.boolValue {
+                return true
+            }
+        }
+        let systemReg = url.appendingPathComponent("system.reg")
+        if fm.fileExists(atPath: systemReg.path) {
+            return true
+        }
+        return false
+    }
+
+    /// Resolves the Windows C: drive directory inside a bottle (`drive_c` or `c_drive`).
+    public static func resolveDriveC(in bottleURL: URL) -> URL {
+        let fm = FileManager.default
+        let driveC = bottleURL.appendingPathComponent("drive_c", isDirectory: true)
+        if fm.fileExists(atPath: driveC.path) {
+            return driveC
+        }
+        let cDrive = bottleURL.appendingPathComponent("c_drive", isDirectory: true)
+        if fm.fileExists(atPath: cDrive.path) {
+            return cDrive
+        }
+        return driveC
+    }
+
+    /// Recursively scans `activeSearchDirectories` and returns all valid Wine/CrossOver bottles.
+    public func discoverBottles() -> [CrossOverBottle] {
+        let fm = FileManager.default
+        var seenPaths = Set<String>()
+        var bottles: [CrossOverBottle] = []
+
+        func recordBottle(_ url: URL) {
+            let canonical = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard seenPaths.insert(canonical).inserted else { return }
+            bottles.append(inspectBottle(at: url))
+        }
+
+        for root in activeSearchDirectories {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+
+            // If the selected folder itself is a Wine bottle, include it directly.
+            if Self.isValidBottleDirectory(root) {
+                recordBottle(root)
+                continue
+            }
+
+            guard let enumerator = fm.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles, .skipsPackageDescendants]
+            ) else {
+                continue
+            }
+
+            while let item = enumerator.nextObject() as? URL {
+                if enumerator.level > 4 {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let name = item.lastPathComponent.lowercased()
+                if name == "drive_c" || name == "c_drive" || name == "dosdevices" || name == "windows" {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                if Self.isValidBottleDirectory(item) {
+                    recordBottle(item)
+                    enumerator.skipDescendants()
+                }
+            }
+        }
+
         return bottles.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// Inspects a single bottle directory at `bottleURL`.
     public func inspectBottle(at bottleURL: URL) -> CrossOverBottle {
         let fm = FileManager.default
-        let sys32 = bottleURL.appendingPathComponent("drive_c/windows/system32", isDirectory: true)
-        let syswow64 = bottleURL.appendingPathComponent("drive_c/windows/syswow64", isDirectory: true)
+        let driveC = Self.resolveDriveC(in: bottleURL)
+        let sys32 = driveC.appendingPathComponent("windows/system32", isDirectory: true)
+        let syswow64 = driveC.appendingPathComponent("windows/syswow64", isDirectory: true)
         let hasSys32 = fm.fileExists(atPath: sys32.path)
         let hasWow64 = fm.fileExists(atPath: syswow64.path)
 
@@ -152,10 +314,10 @@ public final class CrossOverManager: @unchecked Sendable {
     @discardableResult
     public func installProxy(into bottle: CrossOverBottle) throws -> CrossOverBottle {
         let fm = FileManager.default
-        let driveC = bottle.url.appendingPathComponent("drive_c", isDirectory: true)
-        guard fm.fileExists(atPath: driveC.path) else {
+        guard Self.isValidBottleDirectory(bottle.url) else {
             throw CrossOverError.bottleNotFound(bottle.url.path)
         }
+        let driveC = Self.resolveDriveC(in: bottle.url)
 
         let (x64URL, x86URL) = locateProxyDLLs()
         guard let x64 = x64URL else {
@@ -202,10 +364,10 @@ public final class CrossOverManager: @unchecked Sendable {
     @discardableResult
     public func uninstallProxy(from bottle: CrossOverBottle) throws -> CrossOverBottle {
         let fm = FileManager.default
-        let driveC = bottle.url.appendingPathComponent("drive_c", isDirectory: true)
-        guard fm.fileExists(atPath: driveC.path) else {
+        guard Self.isValidBottleDirectory(bottle.url) else {
             throw CrossOverError.bottleNotFound(bottle.url.path)
         }
+        let driveC = Self.resolveDriveC(in: bottle.url)
 
         do {
             let sys32 = driveC.appendingPathComponent("windows/system32", isDirectory: true)
@@ -350,14 +512,15 @@ public final class CrossOverManager: @unchecked Sendable {
 
     private static func findF1Executable(in bottleURL: URL) -> URL? {
         let fm = FileManager.default
+        let driveC = resolveDriveC(in: bottleURL)
         let candidates = [
-            "drive_c/Program Files (x86)/Steam/steamapps/common/F1 25/F1_25.exe",
-            "drive_c/Program Files/Steam/steamapps/common/F1 25/F1_25.exe",
-            "drive_c/Program Files/EA Games/F1 25/F1_25.exe",
-            "drive_c/Program Files (x86)/EA Games/F1 25/F1_25.exe",
+            "Program Files (x86)/Steam/steamapps/common/F1 25/F1_25.exe",
+            "Program Files/Steam/steamapps/common/F1 25/F1_25.exe",
+            "Program Files/EA Games/F1 25/F1_25.exe",
+            "Program Files (x86)/EA Games/F1 25/F1_25.exe",
         ]
         for rel in candidates {
-            let url = bottleURL.appendingPathComponent(rel)
+            let url = driveC.appendingPathComponent(rel)
             if fm.fileExists(atPath: url.path) {
                 return url
             }

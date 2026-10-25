@@ -63,8 +63,35 @@ public struct HapticSettings: Codable, Sendable, Equatable {
     public var impacts = HapticLayer(gain: 1, frequencyHz: 0)
     /// Engine vibration tied to RPM.
     public var engine = HapticLayer(enabled: false, gain: 0.15, frequencyHz: 0)
+    /// Low-pass filter cutoff frequency (Hz) for smoothing road texture suspension chatter (10...200 Hz).
+    public var roadTextureLowPassHz: Double = 85.0
+    /// Low-pass filter cutoff frequency (Hz) for shaping curb & rumble strip sawtooth edges (10...200 Hz).
+    public var curbsLowPassHz: Double = 95.0
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled, masterGain, curbs, roadTexture, offTrack, absVibration
+        case tractionSlip, wheelLock, gearShift, impacts, engine
+        case roadTextureLowPassHz, curbsLowPassHz
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        masterGain = try c.decodeIfPresent(Double.self, forKey: .masterGain) ?? 1.0
+        curbs = try c.decodeIfPresent(HapticLayer.self, forKey: .curbs) ?? HapticLayer(gain: 1, frequencyHz: 40)
+        roadTexture = try c.decodeIfPresent(HapticLayer.self, forKey: .roadTexture) ?? HapticLayer(gain: 0.5, frequencyHz: 0)
+        offTrack = try c.decodeIfPresent(HapticLayer.self, forKey: .offTrack) ?? HapticLayer(gain: 0.8, frequencyHz: 18)
+        absVibration = try c.decodeIfPresent(HapticLayer.self, forKey: .absVibration) ?? HapticLayer(gain: 0.8, frequencyHz: 22)
+        tractionSlip = try c.decodeIfPresent(HapticLayer.self, forKey: .tractionSlip) ?? HapticLayer(gain: 0.6, frequencyHz: 30)
+        wheelLock = try c.decodeIfPresent(HapticLayer.self, forKey: .wheelLock) ?? HapticLayer(gain: 0.7, frequencyHz: 15)
+        gearShift = try c.decodeIfPresent(HapticLayer.self, forKey: .gearShift) ?? HapticLayer(gain: 0.6, frequencyHz: 0)
+        impacts = try c.decodeIfPresent(HapticLayer.self, forKey: .impacts) ?? HapticLayer(gain: 1, frequencyHz: 0)
+        engine = try c.decodeIfPresent(HapticLayer.self, forKey: .engine) ?? HapticLayer(enabled: false, gain: 0.15, frequencyHz: 0)
+        roadTextureLowPassHz = try c.decodeIfPresent(Double.self, forKey: .roadTextureLowPassHz) ?? 85.0
+        curbsLowPassHz = try c.decodeIfPresent(Double.self, forKey: .curbsLowPassHz) ?? 95.0
+    }
 }
 
 /// Software conditioning effects added on top of game forces (all 0...1 of full scale).
@@ -133,7 +160,22 @@ public struct TelemetryForceSettings: Codable, Sendable, Equatable {
     public var peakSlipAngleDegrees = 6.0
     /// Speed-dependent centring weight, 0...1.
     public var speedWeighting = 0.5
+    /// Non-linear response curve exponent (gamma), 0.4...2.5 (1.0 = linear, < 1.0 boosts small road forces, > 1.0 softens center).
+    public var responseCurveGamma = 1.0
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case aligningTorqueGain, understeerLightening, peakSlipAngleDegrees, speedWeighting, responseCurveGamma
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        aligningTorqueGain = try c.decodeIfPresent(Double.self, forKey: .aligningTorqueGain) ?? 0.8
+        understeerLightening = try c.decodeIfPresent(Double.self, forKey: .understeerLightening) ?? 0.6
+        peakSlipAngleDegrees = try c.decodeIfPresent(Double.self, forKey: .peakSlipAngleDegrees) ?? 6.0
+        speedWeighting = try c.decodeIfPresent(Double.self, forKey: .speedWeighting) ?? 0.5
+        responseCurveGamma = try c.decodeIfPresent(Double.self, forKey: .responseCurveGamma) ?? 1.0
+    }
 }
 
 /// Rev-light settings for wheels with LEDs.
@@ -144,6 +186,117 @@ public struct LEDSettings: Codable, Sendable, Equatable {
     /// Fraction of max RPM where all LEDs are lit (flashing above).
     public var rpmFullFraction = 0.97
     public init() {}
+}
+
+/// Profile defining how pedal HID usages/axes and active-low/active-high polarity are mapped.
+public enum PedalMappingProfile: String, Codable, Sendable, CaseIterable, Identifiable {
+    /// Automatically uses the Logitech G29/G920 active-low mapping (`Axis.Y` -> Throttle, `Axis.Rz` -> Brake, `Axis.X`/`Axis.Slider` -> Clutch) for Logitech wheels, and Standard HID for others.
+    case auto
+    /// Explicit Logitech G29 / G920 / G27 / G923 pedal set mapping (`Axis.Y` = Throttle, `Axis.Rz` = Brake, `Axis.X` / `Axis.Slider` = Clutch; active-low 255 = 0%, 0 = 100%).
+    case logitechG29G920
+    /// Standard USB HID active-high pedal mapping (0 = 0%, max = 100%).
+    case standardHID
+    /// Custom user-defined per-pedal axis source and inversion overrides.
+    case custom
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .auto: "Auto (Logitech G29/G920 & Standard HID)"
+        case .logitechG29G920: "Logitech G29 / G920 Pedal Set"
+        case .standardHID: "Standard USB HID Pedals"
+        case .custom: "Custom Axis Remapping"
+        }
+    }
+}
+
+/// Logical HID axis usage or report channel that a physical pedal can be mapped from.
+public enum PedalAxisSource: String, Codable, Sendable, CaseIterable, Identifiable {
+    case auto
+    case axisY
+    case axisRz
+    case axisX
+    case axisSlider
+    case axisZ
+    case axisRx
+    case axisRy
+    case simAccelerator
+    case simBrake
+    case simClutch
+    case pedalIndex0
+    case pedalIndex1
+    case pedalIndex2
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .auto: "Auto (Profile Default)"
+        case .axisY: "Axis.Y (Generic Desktop 0x31)"
+        case .axisRz: "Axis.Rz (Generic Desktop 0x35)"
+        case .axisX: "Axis.X (Secondary / 0x30)"
+        case .axisSlider: "Axis.Slider (Generic Desktop 0x36)"
+        case .axisZ: "Axis.Z (Generic Desktop 0x32)"
+        case .axisRx: "Axis.Rx (Generic Desktop 0x33)"
+        case .axisRy: "Axis.Ry (Generic Desktop 0x34)"
+        case .simAccelerator: "Sim Accelerator (0x02:0xBB)"
+        case .simBrake: "Sim Brake (0x02:0xC4)"
+        case .simClutch: "Sim Clutch (0x02:0xC6)"
+        case .pedalIndex0: "Pedal Channel #1"
+        case .pedalIndex1: "Pedal Channel #2"
+        case .pedalIndex2: "Pedal Channel #3"
+        }
+    }
+}
+
+/// Pedal axis mapping, polarity/inversion, and deadzone calibration settings.
+public struct PedalSettings: Codable, Sendable, Equatable {
+    public var profile: PedalMappingProfile = .auto
+    public var throttleSource: PedalAxisSource = .auto
+    public var brakeSource: PedalAxisSource = .auto
+    public var clutchSource: PedalAxisSource = .auto
+    /// Additional user inversion on top of the profile's native polarity (default false = 0% unpressed, 100% pressed).
+    public var invertThrottle: Bool = false
+    public var invertBrake: Bool = false
+    public var invertClutch: Bool = false
+    /// Lower deadzone (0...0.25) so resting potentiometer noise stays at 0%.
+    public var minDeadzone: Double = 0.0
+    /// Upper deadzone (0...0.25) so full travel reaches 100% cleanly.
+    public var maxDeadzone: Double = 0.0
+
+    public init(
+        profile: PedalMappingProfile = .auto,
+        throttleSource: PedalAxisSource = .auto,
+        brakeSource: PedalAxisSource = .auto,
+        clutchSource: PedalAxisSource = .auto,
+        invertThrottle: Bool = false,
+        invertBrake: Bool = false,
+        invertClutch: Bool = false,
+        minDeadzone: Double = 0.0,
+        maxDeadzone: Double = 0.0
+    ) {
+        self.profile = profile
+        self.throttleSource = throttleSource
+        self.brakeSource = brakeSource
+        self.clutchSource = clutchSource
+        self.invertThrottle = invertThrottle
+        self.invertBrake = invertBrake
+        self.invertClutch = invertClutch
+        self.minDeadzone = minDeadzone
+        self.maxDeadzone = maxDeadzone
+    }
+
+    /// Canonical Logitech G29 / G920 pedal profile (`Axis.Y` = Throttle, `Axis.Rz` = Brake, `Axis.X`/`Axis.Slider` = Clutch, unpressed = 0%).
+    public static let logitechG29G920 = PedalSettings(
+        profile: .logitechG29G920,
+        throttleSource: .axisY,
+        brakeSource: .axisRz,
+        clutchSource: .auto,
+        invertThrottle: false,
+        invertBrake: false,
+        invertClutch: false
+    )
 }
 
 /// A complete, user-selectable configuration for one wheel model.
@@ -161,6 +314,7 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var notes: String
     public var mode: FFBMode
     public var steering: SteeringSettings
+    public var pedals: PedalSettings
     public var output: OutputSettings
     public var native: NativeFFBSettings
     public var conditioning: ConditioningSettings
@@ -170,9 +324,10 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
 
     public init(id: String, name: String, wheelModelID: String, game: String = "f1-25", isFactory: Bool = false,
                 notes: String = "", mode: FFBMode = .hybrid, steering: SteeringSettings = .init(),
-                output: OutputSettings = .init(), native: NativeFFBSettings = .init(),
-                conditioning: ConditioningSettings = .init(), haptics: HapticSettings = .init(),
-                telemetryForce: TelemetryForceSettings = .init(), leds: LEDSettings = .init()) {
+                pedals: PedalSettings = .init(), output: OutputSettings = .init(),
+                native: NativeFFBSettings = .init(), conditioning: ConditioningSettings = .init(),
+                haptics: HapticSettings = .init(), telemetryForce: TelemetryForceSettings = .init(),
+                leds: LEDSettings = .init()) {
         self.id = id
         self.name = name
         self.wheelModelID = wheelModelID
@@ -181,6 +336,7 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
         self.notes = notes
         self.mode = mode
         self.steering = steering
+        self.pedals = pedals
         self.output = output
         self.native = native
         self.conditioning = conditioning
@@ -192,8 +348,9 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
     public static func == (a: Preset, b: Preset) -> Bool {
         a.id == b.id && a.name == b.name && a.wheelModelID == b.wheelModelID && a.game == b.game
             && a.isFactory == b.isFactory && a.notes == b.notes && a.mode == b.mode && a.steering == b.steering
-            && a.output == b.output && a.native == b.native && a.conditioning == b.conditioning
-            && a.haptics == b.haptics && a.telemetryForce == b.telemetryForce && a.leds == b.leds
+            && a.pedals == b.pedals && a.output == b.output && a.native == b.native
+            && a.conditioning == b.conditioning && a.haptics == b.haptics
+            && a.telemetryForce == b.telemetryForce && a.leds == b.leds
     }
 
     public func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -205,6 +362,8 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
         p.schemaVersion = Preset.schemaVersion
         p.steering.rotationDegrees = clamp(p.steering.rotationDegrees.rounded(), 90, max(90, maxRotation))
         p.steering.softLockStrength = clamp(p.steering.softLockStrength, 0, 1)
+        p.pedals.minDeadzone = clamp(p.pedals.minDeadzone, 0, 0.25)
+        p.pedals.maxDeadzone = clamp(p.pedals.maxDeadzone, 0, 0.25)
         p.output.masterGain = clamp(p.output.masterGain, 0, 1)
         p.output.torqueCeiling = clamp(p.output.torqueCeiling, 0.05, 1)
         p.output.softKnee = clamp(p.output.softKnee, 0.5, 1)
@@ -220,6 +379,8 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
         p.conditioning.inertia = clamp(p.conditioning.inertia, 0, 1)
         p.conditioning.centerSpring = clamp(p.conditioning.centerSpring, 0, 1)
         p.haptics.masterGain = clamp(p.haptics.masterGain, 0, 2)
+        p.haptics.roadTextureLowPassHz = clamp(p.haptics.roadTextureLowPassHz, 10, 200)
+        p.haptics.curbsLowPassHz = clamp(p.haptics.curbsLowPassHz, 10, 200)
         for kp in HapticSettings.layerKeyPaths {
             p.haptics[keyPath: kp].gain = clamp(p.haptics[keyPath: kp].gain, 0, 2)
             p.haptics[keyPath: kp].frequencyHz = clamp(p.haptics[keyPath: kp].frequencyHz, 0, 200)
@@ -228,6 +389,7 @@ public struct Preset: Codable, Sendable, Equatable, Identifiable, Hashable {
         p.telemetryForce.understeerLightening = clamp(p.telemetryForce.understeerLightening, 0, 1)
         p.telemetryForce.peakSlipAngleDegrees = clamp(p.telemetryForce.peakSlipAngleDegrees, 1, 20)
         p.telemetryForce.speedWeighting = clamp(p.telemetryForce.speedWeighting, 0, 1)
+        p.telemetryForce.responseCurveGamma = clamp(p.telemetryForce.responseCurveGamma, 0.4, 2.5)
         p.leds.rpmStartFraction = clamp(p.leds.rpmStartFraction, 0.3, 0.99)
         p.leds.rpmFullFraction = clamp(p.leds.rpmFullFraction, p.leds.rpmStartFraction + 0.005, 1)
         return p
@@ -269,7 +431,7 @@ extension HapticSettings {
 // `PresetCodec.decode` additionally deep-merges over defaults so missing nested keys load too.
 extension Preset {
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, id, name, wheelModelID, game, isFactory, notes, mode, steering, output, native
+        case schemaVersion, id, name, wheelModelID, game, isFactory, notes, mode, steering, pedals, output, native
         case conditioning, haptics, telemetryForce, leds
     }
 
@@ -289,6 +451,7 @@ extension Preset {
         notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         mode = try c.decodeIfPresent(FFBMode.self, forKey: .mode) ?? .hybrid
         steering = try c.decodeIfPresent(SteeringSettings.self, forKey: .steering) ?? .init()
+        pedals = try c.decodeIfPresent(PedalSettings.self, forKey: .pedals) ?? .init()
         output = try c.decodeIfPresent(OutputSettings.self, forKey: .output) ?? .init()
         native = try c.decodeIfPresent(NativeFFBSettings.self, forKey: .native) ?? .init()
         conditioning = try c.decodeIfPresent(ConditioningSettings.self, forKey: .conditioning) ?? .init()

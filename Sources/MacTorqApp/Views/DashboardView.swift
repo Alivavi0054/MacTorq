@@ -38,8 +38,19 @@ public struct DashboardView: View {
             }
             Spacer()
 
+            Picker("Sim", selection: Binding(
+                get: { vm.selectedGame },
+                set: { vm.selectTelemetryGame($0) }
+            )) {
+                ForEach(TelemetryGame.allCases) { game in
+                    Text(game.displayName).tag(game)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 280)
+
             statusPill(
-                title: "F1 25 UDP (:\(vm.engine.configuration.telemetryPort))",
+                title: "\(vm.selectedGame.displayName) (\(vm.selectedGame.transportSummary))",
                 active: vm.snapshot.telemetryFresh,
                 activeText: "LIVE",
                 idleText: "WAITING"
@@ -112,12 +123,20 @@ public struct DashboardView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    pedalBar("Throttle", value: max(vm.snapshot.wheelState.throttle, Double(vm.snapshot.telemetry.carTelemetry.throttle)), color: .green)
-                    pedalBar("Brake", value: max(vm.snapshot.wheelState.brake, Double(vm.snapshot.telemetry.carTelemetry.brake)), color: .red)
+                    let useHardwarePedals = vm.snapshot.wheelState.hasInput && !vm.snapshot.demoModeActive
+                    let throttleVal = useHardwarePedals
+                        ? vm.snapshot.wheelState.throttle
+                        : max(vm.snapshot.wheelState.throttle, Double(vm.snapshot.telemetry.carTelemetry.throttle))
+                    let brakeVal = useHardwarePedals
+                        ? vm.snapshot.wheelState.brake
+                        : max(vm.snapshot.wheelState.brake, Double(vm.snapshot.telemetry.carTelemetry.brake))
+                    pedalBar("Throttle", value: throttleVal, color: .green)
+                    pedalBar("Brake", value: brakeVal, color: .red)
                     pedalBar("Clutch", value: vm.snapshot.wheelState.clutch, color: .yellow)
-                    Text(String(format: "Velocity: %+.0f °/s", vm.snapshot.wheelState.velocityDegPerSec))
+                    Text("Velocity: \(String(format: "%+.0f", vm.snapshot.wheelState.velocityDegPerSec)) °/s • Pedals: \(vm.snapshot.activePreset.pedals.profile.title)")
                         .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
         }
@@ -132,7 +151,7 @@ public struct DashboardView: View {
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("F1 25 Live Telemetry", systemImage: "speedometer")
+                Label("\(vm.selectedGame.displayName) Live Telemetry", systemImage: "speedometer")
                     .font(.headline)
                 Spacer()
                 // 5-LED Rev Bar

@@ -9,9 +9,13 @@ public final class AppViewModel: ObservableObject {
     public let crossOverManager: CrossOverManager
 
     @Published public var snapshot = FFBEngineSnapshot()
+    @Published public var selectedGame: TelemetryGame = .f1_25
+    @Published public var availableUpdate: ReleaseUpdateInfo?
     @Published public var presets: [Preset] = []
     @Published public var editingPreset: Preset = FactoryPresets.generic
     @Published public var bottles: [CrossOverBottle] = []
+    @Published public var activeBottlesSearchPath: String = CrossOverManager.defaultBottlesDirectory.path
+    @Published public var hasCustomBottlesPath: Bool = false
     @Published public var logs: [LogEntry] = []
     @Published public var selectedLogCategory: LogCategory?
     @Published public var minimumLogLevel: LogLevel = .info
@@ -28,12 +32,16 @@ public final class AppViewModel: ObservableObject {
         self.crossOverManager = crossOverManager
         self.presets = engine.presetStore.all
         self.editingPreset = engine.activePreset
+        self.activeBottlesSearchPath = crossOverManager.bottlesDirectory.path
+        self.hasCustomBottlesPath = crossOverManager.hasCustomBottlesDirectory
         self.bottles = crossOverManager.discoverBottles()
         self.logs = Log.shared.snapshot()
 
         _ = engine.autoSelectWheel(forceSimulated: false)
         try? engine.start(bindSockets: true)
+        self.selectedGame = engine.activeGame
         refresh()
+        checkForUpdates(silentIfCurrent: true)
 
         self.refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -44,7 +52,38 @@ public final class AppViewModel: ObservableObject {
 
     public func refresh() {
         snapshot = engine.snapshot()
+        selectedGame = snapshot.selectedGame
         logs = Log.shared.snapshot()
+    }
+
+    public func selectTelemetryGame(_ game: TelemetryGame) {
+        selectedGame = game
+        engine.setTelemetryGame(game)
+        statusBanner = "Switched telemetry source to \(game.displayName) (\(game.transportSummary))"
+        refresh()
+    }
+
+    public func checkForUpdates(silentIfCurrent: Bool = false) {
+        Task { @MainActor in
+            do {
+                let info = try await UpdateChecker.shared.checkForUpdates(currentVersion: MacTorqVersion.current)
+                if info.isUpdateAvailable {
+                    self.availableUpdate = info
+                } else if !silentIfCurrent {
+                    self.statusBanner = "MacTorq v\(MacTorqVersion.current) is up to date (latest: \(info.tagName))"
+                }
+            } catch {
+                if !silentIfCurrent {
+                    self.statusBanner = "Update check failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    public func openUpdateDownload(_ info: ReleaseUpdateInfo) {
+        if let url = URL(string: info.htmlURL) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     public func toggleEngine() {
@@ -136,7 +175,37 @@ public final class AppViewModel: ObservableObject {
     // MARK: - CrossOver
 
     public func refreshBottles() {
+        activeBottlesSearchPath = crossOverManager.bottlesDirectory.path
+        hasCustomBottlesPath = crossOverManager.hasCustomBottlesDirectory
         bottles = crossOverManager.discoverBottles()
+    }
+
+    public func chooseCustomBottlesFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Custom CrossOver Bottles Folder"
+        panel.message = "Select your CrossOver Bottles folder or a specific Wine bottle directory."
+        panel.prompt = "Choose Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.treatsFilePackagesAsDirectories = true
+        panel.directoryURL = crossOverManager.bottlesDirectory
+
+        if panel.runModal() == .OK, let selectedURL = panel.url {
+            setCustomBottlesFolder(selectedURL)
+        }
+    }
+
+    public func setCustomBottlesFolder(_ url: URL) {
+        crossOverManager.setCustomBottlesDirectory(url)
+        refreshBottles()
+        statusBanner = "Custom bottles folder set to \(url.path) (\(bottles.count) bottle(s) found)"
+    }
+
+    public func resetBottlesFolderToDefault() {
+        crossOverManager.resetBottlesDirectoryToDefault()
+        refreshBottles()
+        statusBanner = "Reset CrossOver bottles folder to default (\(activeBottlesSearchPath))"
     }
 
     public func installProxy(into bottle: CrossOverBottle) {

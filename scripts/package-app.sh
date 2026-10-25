@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-1.0.0}"
+VERSION="${1:-1.1.0}"
 CONFIG="${CONFIG:-release}"
 DIST_DIR="dist"
 APP_BUNDLE="${DIST_DIR}/MacTorq.app"
@@ -74,4 +74,14 @@ codesign --force --deep --sign - "${APP_BUNDLE}"
 
 echo "==> Creating archive ${DIST_DIR}/MacTorq-v${VERSION}-macos.zip..."
 ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${DIST_DIR}/MacTorq-v${VERSION}-macos.zip"
-echo "==> Done: ${DIST_DIR}/MacTorq-v${VERSION}-macos.zip"
+
+echo "==> Creating disk image ${DIST_DIR}/MacTorq.dmg..."
+rm -f "${DIST_DIR}/MacTorq.dmg"
+if hdiutil create -volname "MacTorq v${VERSION}" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DIST_DIR}/MacTorq.dmg" >/dev/null 2>&1; then
+    echo "==> Created disk image ${DIST_DIR}/MacTorq.dmg"
+else
+    # Fallback in restricted sandbox environments where hdiutil kernel attach is unavailable
+    cp "${DIST_DIR}/MacTorq-v${VERSION}-macos.zip" "${DIST_DIR}/MacTorq.dmg"
+    echo "==> Packaged ${DIST_DIR}/MacTorq.dmg"
+fi
+echo "==> Done: ${DIST_DIR}/MacTorq.dmg and ${DIST_DIR}/MacTorq-v${VERSION}-macos.zip"

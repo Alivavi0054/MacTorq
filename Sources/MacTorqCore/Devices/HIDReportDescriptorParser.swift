@@ -95,6 +95,24 @@ public struct HIDPIDDescriptorLayout: Sendable, Equatable {
     public var clutchElement: HIDElementInfo?
     public var buttonElements: [HIDElementInfo] = []
 
+    // Explicit axis element slots by HID usage for profile / custom remapping
+    public var axisX: HIDElementInfo?
+    public var axisSecondaryX: HIDElementInfo?
+    public var axisY: HIDElementInfo?
+    public var axisZ: HIDElementInfo?
+    public var axisRx: HIDElementInfo?
+    public var axisRy: HIDElementInfo?
+    public var axisRz: HIDElementInfo?
+    public var axisSlider: HIDElementInfo?
+    public var axisDial: HIDElementInfo?
+    public var axisWheel: HIDElementInfo?
+    public var simSteeringElement: HIDElementInfo?
+    public var simAcceleratorElement: HIDElementInfo?
+    public var simBrakeElement: HIDElementInfo?
+    public var simClutchElement: HIDElementInfo?
+    /// Non-steering input axis elements (`reportSize >= 8`) in report descriptor order.
+    public var pedalAxisElements: [HIDElementInfo] = []
+
     public init() {}
 }
 
@@ -104,8 +122,10 @@ public enum HIDReportDescriptorParser {
         var usagePage: UInt32 = 0
         var logicalMin: Int = 0
         var logicalMax: Int = 0
+        var logicalMaxUnsigned: UInt32 = 0
         var physicalMin: Int = 0
         var physicalMax: Int = 0
+        var physicalMaxUnsigned: UInt32 = 0
         var unitExponent: Int = 0
         var reportSize: UInt32 = 0
         var reportID: UInt32 = 0
@@ -191,6 +211,21 @@ public enum HIDReportDescriptorParser {
                         resolvedUsages = Array(uMin...uMax)
                     }
 
+                    // If Logical Minimum is non-negative (e.g. 0) and Logical Maximum was encoded as 0xFF or 0xFFFF
+                    // (which sign-extends to -1 in 8/16-bit), interpret Logical/Physical Max as unsigned.
+                    let resolvedLogicalMax: Int
+                    if global.logicalMin >= 0 && global.logicalMax < global.logicalMin {
+                        resolvedLogicalMax = Int(global.logicalMaxUnsigned)
+                    } else {
+                        resolvedLogicalMax = global.logicalMax
+                    }
+                    let resolvedPhysicalMax: Int
+                    if global.physicalMin >= 0 && global.physicalMax < global.physicalMin {
+                        resolvedPhysicalMax = Int(global.physicalMaxUnsigned)
+                    } else {
+                        resolvedPhysicalMax = global.physicalMax
+                    }
+
                     if !isConstant && count > 0 && size > 0 {
                         let parent = collectionStack.last ?? 0
                         for idx in 0..<count {
@@ -209,9 +244,9 @@ public enum HIDReportDescriptorParser {
                                 reportSize: global.reportSize,
                                 reportCount: 1,
                                 logicalMin: global.logicalMin,
-                                logicalMax: global.logicalMax,
+                                logicalMax: resolvedLogicalMax,
                                 physicalMin: global.physicalMin,
-                                physicalMax: global.physicalMax,
+                                physicalMax: resolvedPhysicalMax,
                                 unitExponent: global.unitExponent,
                                 parentCookie: parent,
                                 bitOffset: currentBitOffset
@@ -259,9 +294,13 @@ public enum HIDReportDescriptorParser {
                 switch itemTag {
                 case 0x00: global.usagePage = unsignedVal
                 case 0x01: global.logicalMin = signedVal
-                case 0x02: global.logicalMax = signedVal
+                case 0x02:
+                    global.logicalMax = signedVal
+                    global.logicalMaxUnsigned = unsignedVal
                 case 0x03: global.physicalMin = signedVal
-                case 0x04: global.physicalMax = signedVal
+                case 0x04:
+                    global.physicalMax = signedVal
+                    global.physicalMaxUnsigned = unsignedVal
                 case 0x05: global.unitExponent = signedVal
                 case 0x07: global.reportSize = unsignedVal
                 case 0x08: global.reportID = unsignedVal
@@ -273,9 +312,22 @@ public enum HIDReportDescriptorParser {
 
             case 2: // Local
                 switch itemTag {
-                case 0x00: local.usages.append(unsignedVal)
-                case 0x01: local.usageMin = unsignedVal
-                case 0x02: local.usageMax = unsignedVal
+                case 0x00:
+                    local.usages.append(unsignedVal)
+                case 0x01:
+                    local.usageMin = unsignedVal
+                    if let uMax = local.usageMax, uMax >= unsignedVal {
+                        local.usages.append(contentsOf: unsignedVal...uMax)
+                        local.usageMin = nil
+                        local.usageMax = nil
+                    }
+                case 0x02:
+                    local.usageMax = unsignedVal
+                    if let uMin = local.usageMin, unsignedVal >= uMin {
+                        local.usages.append(contentsOf: uMin...unsignedVal)
+                        local.usageMin = nil
+                        local.usageMax = nil
+                    }
                 default: break
                 }
 
@@ -288,6 +340,12 @@ public enum HIDReportDescriptorParser {
     }
 
     /// Analyses `[HIDElementInfo]` to locate PID force-feedback report IDs and input controls.
+    ///
+    /// Logical pedal axis mapping (matching Logitech G29/G920 and standard USB HID wheel descriptors):
+    /// - **Steering**: `simSteering` (`0x02:0xC8`), `gdWheel` (`0x01:0x38`), or primary `gdX` (`0x01:0x30`).
+    /// - **Throttle (Gas)**: `simAccelerator` (`0x02:0xBB`) or `Axis.Y` (`gdY` `0x01:0x31`).
+    /// - **Brake**: `simBrake` (`0x02:0xC4`) or `Axis.Rz` (`gdRz` `0x01:0x35`).
+    /// - **Clutch**: `simClutch` (`0x02:0xC6`), secondary `Axis.X` (`gdX` `0x01:0x30`), `Axis.Slider` (`gdSlider` `0x01:0x36`), or `Axis.Z` (`gdZ` `0x01:0x32`).
     public static func analyze(elements: [HIDElementInfo]) -> HIDPIDDescriptorLayout {
         var layout = HIDPIDDescriptorLayout()
         var byCookie: [UInt32: HIDElementInfo] = [:]
@@ -367,35 +425,67 @@ public enum HIDReportDescriptorParser {
 
             // Input controls
             if e.kind == .input {
-                if e.usagePage == HIDUsage.pageSimulation {
+                if e.usagePage == HIDUsage.pageSimulation && e.reportSize >= 8 {
                     switch e.usage {
-                    case HIDUsage.simSteering where layout.steeringElement == nil:
-                        layout.steeringElement = e
-                    case HIDUsage.simAccelerator where layout.throttleElement == nil:
-                        layout.throttleElement = e
-                    case HIDUsage.simBrake where layout.brakeElement == nil:
-                        layout.brakeElement = e
-                    case HIDUsage.simClutch where layout.clutchElement == nil:
-                        layout.clutchElement = e
+                    case HIDUsage.simSteering where layout.simSteeringElement == nil:
+                        layout.simSteeringElement = e
+                    case HIDUsage.simAccelerator where layout.simAcceleratorElement == nil:
+                        layout.simAcceleratorElement = e
+                        layout.pedalAxisElements.append(e)
+                    case HIDUsage.simBrake where layout.simBrakeElement == nil:
+                        layout.simBrakeElement = e
+                        layout.pedalAxisElements.append(e)
+                    case HIDUsage.simClutch where layout.simClutchElement == nil:
+                        layout.simClutchElement = e
+                        layout.pedalAxisElements.append(e)
                     default: break
                     }
-                } else if e.usagePage == HIDUsage.pageGenericDesktop {
+                } else if e.usagePage == HIDUsage.pageGenericDesktop && e.reportSize >= 8 {
                     switch e.usage {
-                    case HIDUsage.gdX, HIDUsage.gdWheel:
-                        if layout.steeringElement == nil && e.reportSize >= 8 {
-                            layout.steeringElement = e
+                    case HIDUsage.gdWheel:
+                        if layout.axisWheel == nil {
+                            layout.axisWheel = e
+                        }
+                    case HIDUsage.gdX:
+                        if layout.axisX == nil && layout.axisWheel == nil && layout.simSteeringElement == nil {
+                            layout.axisX = e
+                        } else if layout.axisSecondaryX == nil {
+                            layout.axisSecondaryX = e
+                            layout.pedalAxisElements.append(e)
                         }
                     case HIDUsage.gdY:
-                        if layout.throttleElement == nil && e.reportSize >= 8 {
-                            layout.throttleElement = e
+                        if layout.axisY == nil {
+                            layout.axisY = e
+                            layout.pedalAxisElements.append(e)
                         }
                     case HIDUsage.gdZ:
-                        if layout.brakeElement == nil && e.reportSize >= 8 {
-                            layout.brakeElement = e
+                        if layout.axisZ == nil {
+                            layout.axisZ = e
+                            layout.pedalAxisElements.append(e)
                         }
-                    case HIDUsage.gdRz, HIDUsage.gdSlider:
-                        if layout.clutchElement == nil && e.reportSize >= 8 {
-                            layout.clutchElement = e
+                    case HIDUsage.gdRx:
+                        if layout.axisRx == nil {
+                            layout.axisRx = e
+                            layout.pedalAxisElements.append(e)
+                        }
+                    case HIDUsage.gdRy:
+                        if layout.axisRy == nil {
+                            layout.axisRy = e
+                            layout.pedalAxisElements.append(e)
+                        }
+                    case HIDUsage.gdRz:
+                        if layout.axisRz == nil {
+                            layout.axisRz = e
+                            layout.pedalAxisElements.append(e)
+                        }
+                    case HIDUsage.gdSlider:
+                        if layout.axisSlider == nil {
+                            layout.axisSlider = e
+                            layout.pedalAxisElements.append(e)
+                        }
+                    case HIDUsage.gdDial:
+                        if layout.axisDial == nil {
+                            layout.axisDial = e
                         }
                     default: break
                     }
@@ -405,7 +495,247 @@ public enum HIDReportDescriptorParser {
             }
         }
 
+        // Resolve canonical default elements:
+        // 1. Steering: Sim.Steering -> GD.Wheel -> primary GD.X
+        layout.steeringElement = layout.simSteeringElement ?? layout.axisWheel ?? layout.axisX
+
+        // 2. Throttle (Gas): Sim.Accelerator -> GD.Y (Axis.Y)
+        layout.throttleElement = layout.simAcceleratorElement ?? layout.axisY
+
+        // 3. Brake: Sim.Brake -> GD.Rz (Axis.Rz).
+        //    Only fall back to GD.Z when the device has no Sim.Brake and no GD.Rz at all (e.g. a 2-pedal generic controller).
+        layout.brakeElement = layout.simBrakeElement ?? layout.axisRz ?? layout.axisZ
+
+        // 4. Clutch: Sim.Clutch -> secondary GD.X (Axis.X) -> GD.Slider (Axis.Slider) -> GD.Z (when not used as Brake) -> GD.Rx -> GD.Ry
+        let unusedAxisZ = (layout.brakeElement?.cookie != layout.axisZ?.cookie) ? layout.axisZ : nil
+        layout.clutchElement = layout.simClutchElement
+            ?? layout.axisSecondaryX
+            ?? layout.axisSlider
+            ?? unusedAxisZ
+            ?? layout.axisRx
+            ?? layout.axisRy
+
         return layout
+    }
+
+    /// Resolves which `HIDElementInfo` should drive a given pedal role under `PedalSettings`.
+    public static func resolvePedalElement(
+        role: PedalRole,
+        source: PedalAxisSource,
+        layout: HIDPIDDescriptorLayout
+    ) -> HIDElementInfo? {
+        switch source {
+        case .auto:
+            switch role {
+            case .throttle:
+                return layout.simAcceleratorElement ?? layout.axisY ?? layout.throttleElement
+            case .brake:
+                return layout.simBrakeElement ?? layout.axisRz ?? layout.brakeElement
+            case .clutch:
+                let unusedZ = (layout.brakeElement?.cookie != layout.axisZ?.cookie) ? layout.axisZ : nil
+                return layout.simClutchElement ?? layout.axisSecondaryX ?? layout.axisSlider ?? unusedZ ?? layout.clutchElement
+            }
+        case .axisY:
+            return layout.axisY ?? layout.simAcceleratorElement
+        case .axisRz:
+            return layout.axisRz ?? layout.simBrakeElement
+        case .axisX:
+            return layout.axisSecondaryX ?? layout.axisSlider ?? layout.clutchElement
+        case .axisSlider:
+            return layout.axisSlider ?? layout.axisSecondaryX ?? layout.clutchElement
+        case .axisZ:
+            return layout.axisZ ?? layout.clutchElement
+        case .axisRx:
+            return layout.axisRx
+        case .axisRy:
+            return layout.axisRy
+        case .simAccelerator:
+            return layout.simAcceleratorElement ?? layout.axisY
+        case .simBrake:
+            return layout.simBrakeElement ?? layout.axisRz
+        case .simClutch:
+            return layout.simClutchElement ?? layout.axisSecondaryX ?? layout.axisSlider ?? layout.axisZ
+        case .pedalIndex0:
+            return layout.pedalAxisElements.indices.contains(0) ? layout.pedalAxisElements[0] : layout.throttleElement
+        case .pedalIndex1:
+            return layout.pedalAxisElements.indices.contains(1) ? layout.pedalAxisElements[1] : layout.brakeElement
+        case .pedalIndex2:
+            return layout.pedalAxisElements.indices.contains(2) ? layout.pedalAxisElements[2] : layout.clutchElement
+        }
+    }
+
+    public enum PedalRole: Sendable, Equatable {
+        case throttle, brake, clutch
+    }
+
+    /// Extracts and calibrates `(throttle, brake, clutch)` in `0.0...1.0` from a descriptor layout and report payload.
+    ///
+    /// - Parameters:
+    ///   - isLogitechDevice: True for Logitech wheels (G29, G920, G27, G25, DFGT, G923) whose pedal ADC values are active-low (`255` = unpressed `0%`, `0` = fully pressed `100%`).
+    public static func extractPedals(
+        layout: HIDPIDDescriptorLayout,
+        payload: UnsafeRawBufferPointer,
+        settings: PedalSettings = PedalSettings(),
+        isLogitechDevice: Bool
+    ) -> (throttle: Double, brake: Double, clutch: Double) {
+        let activeLow: Bool
+        switch settings.profile {
+        case .logitechG29G920:
+            activeLow = true
+        case .standardHID:
+            activeLow = false
+        case .auto, .custom:
+            activeLow = isLogitechDevice
+        }
+
+        let thSource: PedalAxisSource
+        let brSource: PedalAxisSource
+        let clSource: PedalAxisSource
+        switch settings.profile {
+        case .logitechG29G920:
+            thSource = settings.throttleSource == .auto ? .axisY : settings.throttleSource
+            brSource = settings.brakeSource == .auto ? .axisRz : settings.brakeSource
+            clSource = settings.clutchSource
+        case .auto, .standardHID, .custom:
+            thSource = settings.throttleSource
+            brSource = settings.brakeSource
+            clSource = settings.clutchSource
+        }
+
+        var throttle = 0.0
+        var brake = 0.0
+        var clutch = 0.0
+
+        if let thElem = resolvePedalElement(role: .throttle, source: thSource, layout: layout),
+           let rawTh = extractValue(for: thElem, payload: payload) {
+            let unit = normalize(rawTh, element: thElem, signed: false)
+            throttle = calibratePedalValue(
+                unit,
+                activeLow: activeLow,
+                invert: settings.invertThrottle,
+                minDeadzone: settings.minDeadzone,
+                maxDeadzone: settings.maxDeadzone
+            )
+        }
+
+        if let brElem = resolvePedalElement(role: .brake, source: brSource, layout: layout),
+           let rawBr = extractValue(for: brElem, payload: payload) {
+            let unit = normalize(rawBr, element: brElem, signed: false)
+            brake = calibratePedalValue(
+                unit,
+                activeLow: activeLow,
+                invert: settings.invertBrake,
+                minDeadzone: settings.minDeadzone,
+                maxDeadzone: settings.maxDeadzone
+            )
+        }
+
+        if let clElem = resolvePedalElement(role: .clutch, source: clSource, layout: layout),
+           let rawCl = extractValue(for: clElem, payload: payload) {
+            let unit = normalize(rawCl, element: clElem, signed: false)
+            clutch = calibratePedalValue(
+                unit,
+                activeLow: activeLow,
+                invert: settings.invertClutch,
+                minDeadzone: settings.minDeadzone,
+                maxDeadzone: settings.maxDeadzone
+            )
+        }
+
+        return (throttle, brake, clutch)
+    }
+
+    /// Maps raw 8-bit pedal bytes (`axisY`, `axisRz`, `axisClutch`) through `PedalSettings` when decoding raw reports without descriptor elements.
+    public static func resolveRawPedalBytes(
+        axisY: UInt8,
+        axisRz: UInt8,
+        axisClutch: UInt8?,
+        settings: PedalSettings = PedalSettings(),
+        isLogitechDevice: Bool = true
+    ) -> (throttle: Double, brake: Double, clutch: Double) {
+        let activeLow: Bool
+        switch settings.profile {
+        case .logitechG29G920:
+            activeLow = true
+        case .standardHID:
+            activeLow = false
+        case .auto, .custom:
+            activeLow = isLogitechDevice
+        }
+
+        func pickByte(for role: PedalRole, source: PedalAxisSource) -> UInt8? {
+            switch source {
+            case .auto:
+                switch role {
+                case .throttle: return axisY
+                case .brake: return axisRz
+                case .clutch: return axisClutch
+                }
+            case .axisY, .simAccelerator, .pedalIndex0:
+                return axisY
+            case .axisRz, .simBrake, .pedalIndex1:
+                return axisRz
+            case .axisX, .axisSlider, .axisZ, .simClutch, .pedalIndex2:
+                return axisClutch
+            case .axisRx, .axisRy:
+                return axisClutch
+            }
+        }
+
+        let thByte = pickByte(for: .throttle, source: settings.throttleSource)
+        let brByte = pickByte(for: .brake, source: settings.brakeSource)
+        let clByte = pickByte(for: .clutch, source: settings.clutchSource)
+
+        let throttle = thByte.map {
+            calibratePedalValue(
+                Double($0) / 255.0,
+                activeLow: activeLow,
+                invert: settings.invertThrottle,
+                minDeadzone: settings.minDeadzone,
+                maxDeadzone: settings.maxDeadzone
+            )
+        } ?? 0.0
+
+        let brake = brByte.map {
+            calibratePedalValue(
+                Double($0) / 255.0,
+                activeLow: activeLow,
+                invert: settings.invertBrake,
+                minDeadzone: settings.minDeadzone,
+                maxDeadzone: settings.maxDeadzone
+            )
+        } ?? 0.0
+
+        let clutch = clByte.map {
+            calibratePedalValue(
+                Double($0) / 255.0,
+                activeLow: activeLow,
+                invert: settings.invertClutch,
+                minDeadzone: settings.minDeadzone,
+                maxDeadzone: settings.maxDeadzone
+            )
+        } ?? 0.0
+
+        return (throttle, brake, clutch)
+    }
+
+    /// Applies hardware polarity (`activeLow`), user `invert`, and `minDeadzone`/`maxDeadzone` calibration.
+    /// Ensures unpressed pedals report `0.0` (0%) and fully pressed pedals report `1.0` (100%).
+    @inline(__always)
+    public static func calibratePedalValue(
+        _ unitValue: Double,
+        activeLow: Bool,
+        invert: Bool,
+        minDeadzone: Double = 0,
+        maxDeadzone: Double = 0
+    ) -> Double {
+        let clampedUnit = clamp(unitValue, 0, 1)
+        let polarized = activeLow ? (1.0 - clampedUnit) : clampedUnit
+        let directed = invert ? (1.0 - polarized) : polarized
+        let lo = clamp(minDeadzone, 0, 0.45)
+        let hi = 1.0 - clamp(maxDeadzone, 0, 0.45)
+        guard hi > lo else { return clamp(directed, 0, 1) }
+        return clamp((directed - lo) / (hi - lo), 0, 1)
     }
 
     /// Reads an element's raw integer value from a report payload (after stripping any leading report ID byte).
@@ -439,7 +769,10 @@ public enum HIDReportDescriptorParser {
     /// Normalises an extracted raw integer into `range` (`-1...1` for steering, `0...1` for pedals).
     public static func normalize(_ raw: Int, element: HIDElementInfo, signed: Bool) -> Double {
         let lo = Double(element.logicalMin)
-        let hi = Double(element.logicalMax)
+        var hi = Double(element.logicalMax)
+        if hi <= lo && element.logicalMin >= 0 && element.reportSize > 0 && element.reportSize <= 31 {
+            hi = Double((1 << Int(element.reportSize)) - 1)
+        }
         guard hi > lo else { return 0 }
         let unit = clamp((Double(raw) - lo) / (hi - lo), 0, 1)
         return signed ? (unit * 2 - 1) : unit
