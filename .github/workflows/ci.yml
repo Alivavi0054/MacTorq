@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: brew install mingw-w64
+
+      - name: Build MacTorqDI Proxy DLLs (x64 & x86)
+        run: |
+          make -C Windows/MacTorqDI \
+            CC_X64="$(which x86_64-w64-mingw32-gcc)" \
+            CC_X86="$(which i686-w64-mingw32-gcc)" \
+            all
+
+      - name: Build Swift Targets
+        run: swift build
+
+      - name: Run Self-Test Suite
+        run: swift run mactorq-selftest

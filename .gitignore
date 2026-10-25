@@ -1,0 +1,17 @@
+# Swift Package Manager & Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+
+# MinGW Proxy Build Outputs & Packaging Artifacts
+Windows/MacTorqDI/build/
+dist/
+*.app/
+*.dmg
+*.zip
+
+# macOS System Files
+.DS_Store

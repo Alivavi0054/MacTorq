@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: brew install mingw-w64
+
+      - name: Run Self-Test Suite
+        run: swift run mactorq-selftest
+
+      - name: Package MacTorq.app
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          chmod +x scripts/package-app.sh
+          ./scripts/package-app.sh "${VERSION}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/MacTorq-v*-macos.zip
+            Windows/MacTorqDI/build/x64/dinput8.dll
+          generate_release_notes: true
