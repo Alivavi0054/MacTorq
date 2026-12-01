@@ -287,10 +287,10 @@ public struct PedalSettings: Codable, Sendable, Equatable {
         self.maxDeadzone = maxDeadzone
     }
 
-    /// Canonical Logitech G29 / G920 pedal profile (`Axis.Y` = Throttle, `Axis.Rz` = Brake, `Axis.X`/`Axis.Slider` = Clutch, unpressed = 0%).
+    /// Canonical Logitech G29 / G920 pedal profile (Byte 6 `Axis.Z` = Throttle, Byte 7 `Axis.Rz` = Brake, Byte 8 `Axis.Y` / `Axis.Slider` = Clutch, unpressed = 0%).
     public static let logitechG29G920 = PedalSettings(
         profile: .logitechG29G920,
-        throttleSource: .axisY,
+        throttleSource: .auto,
         brakeSource: .axisRz,
         clutchSource: .auto,
         invertThrottle: false,

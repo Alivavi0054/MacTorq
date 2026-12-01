@@ -148,23 +148,61 @@ public final class InputOnlyWheelDriver: WheelDriver, @unchecked Sendable {
 }
 
 /// Discovers racing wheels over `IOHIDManager` and instantiates matching `WheelDriver`s.
+///
+/// A single `IOHIDManager` is created on first use and kept open for the lifetime of the
+/// manager. This matters: `IOHIDDeviceRef`s are owned by the manager that produced them, so
+/// scanning with a throwaway manager and closing it leaves behind handles that
+/// `IOHIDDeviceOpen` rejects with `kIOReturnBadArgument` (0xE00002C2). The same error appears
+/// when CrossOver's `winebus.sys` re-probes the USB device on game launch and macOS
+/// re-enumerates it under a new registry ID — so every lookup re-reads the live device set and
+/// can fall back to matching on vendor/product/location instead of the stale registry ID.
 public final class HIDDeviceManager: @unchecked Sendable {
     private struct SendableHIDDevice: @unchecked Sendable {
         let device: IOHIDDevice
     }
 
-    private var manager: IOHIDManager?
+    /// Long-lived manager that owns every `IOHIDDevice` handed out by this type.
+    private let managerLock = Locked<SendableHIDManager?>(nil)
     private let devicesLock = Locked<[DiscoveredWheel]>([])
     private let rawDevicesLock = Locked<[UInt64: SendableHIDDevice]>([:])
     private let changeCallback = Locked<(@Sendable ([DiscoveredWheel]) -> Void)?>(nil)
+    private let monitoringLock = Locked(false)
+
+    private struct SendableHIDManager: @unchecked Sendable {
+        let manager: IOHIDManager
+    }
 
     public init() {}
 
     deinit {
         stopMonitoring()
+        // Close the persistent manager only when the whole HIDDeviceManager goes away.
+        if let box = managerLock.value {
+            _ = IOHIDManagerClose(box.manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
     }
 
     public var discoveredDevices: [DiscoveredWheel] { devicesLock.value }
+
+    public var isMonitoring: Bool { monitoringLock.value }
+
+    /// Returns the shared `IOHIDManager`, creating and opening it on first use.
+    /// Never closed by a scan — closing it would invalidate every device reference handed out.
+    private func sharedManager() -> IOHIDManager {
+        managerLock.withLock { box in
+            if let existing = box {
+                return existing.manager
+            }
+            let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+            IOHIDManagerSetDeviceMatchingMultiple(mgr, Self.matchingDictionaries as CFArray)
+            let kr = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
+            if kr != kIOReturnSuccess {
+                logWarning(.hid, "IOHIDManagerOpen returned \(String(format: "0x%08X", UInt32(bitPattern: kr)))")
+            }
+            box = SendableHIDManager(manager: mgr)
+            return mgr
+        }
+    }
 
     /// Creates the appropriate `WheelDriver` for a `WheelModel` and `HIDTransport`.
     public static func makeDriver(model: WheelModel, transport: HIDTransport) -> WheelDriver {
@@ -206,68 +244,171 @@ public final class HIDDeviceManager: @unchecked Sendable {
     }
 
     /// Performs a synchronous scan of attached HID controllers and returns recognised wheels.
+    ///
+    /// Uses the persistent manager, so the `IOHIDDevice` references recorded here stay valid
+    /// for a later `openDriver(for:)`.
     @discardableResult
     public func scanConnectedDevices() -> [DiscoveredWheel] {
-        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatchingMultiple(mgr, Self.matchingDictionaries as CFArray)
-        _ = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-        defer { _ = IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone)) }
-
+        let mgr = sharedManager()
         guard let cfSet = IOHIDManagerCopyDevices(mgr) as? Set<IOHIDDevice> else {
+            rawDevicesLock.set([:])
             devicesLock.set([])
             return []
         }
 
         var discovered: [DiscoveredWheel] = []
         var rawMap: [UInt64: SendableHIDDevice] = [:]
+        // The G29 publishes two IOHIDDevice services on one physical wheel: the Generic
+        // Desktop joystick interface that carries axes/pedals/force feedback, and a
+        // vendor-defined (usage page 0xFF00) interface that does not. Keyed by physical
+        // device so only the usable interface survives.
+        var bestByPhysicalDevice: [PhysicalDeviceKey: DiscoveredWheel] = [:]
+
         for dev in cfSet {
             let info = IOHIDTransport.extractDeviceInfo(dev)
             let elements = IOHIDTransport.extractElements(dev)
-            if let item = Self.classify(info: info, elements: elements) {
-                discovered.append(item)
-                rawMap[info.registryID] = SendableHIDDevice(device: dev)
+            guard let item = Self.classify(info: info, elements: elements) else { continue }
+            let key = PhysicalDeviceKey(info)
+            if let existing = bestByPhysicalDevice[key],
+               Self.interfaceScore(existing.info) >= Self.interfaceScore(info) {
+                continue
             }
+            bestByPhysicalDevice[key] = item
+            rawMap[info.registryID] = SendableHIDDevice(device: dev)
         }
+
+        // Drop the raw references for interfaces that lost the de-duplication pass.
+        let keptIDs = Set(bestByPhysicalDevice.values.map(\.info.registryID))
+        rawMap = rawMap.filter { keptIDs.contains($0.key) }
+
+        discovered = Array(bestByPhysicalDevice.values)
         discovered.sort { $0.model.displayName < $1.model.displayName }
         rawDevicesLock.set(rawMap)
         devicesLock.set(discovered)
         return discovered
     }
 
-    /// Opens a real `IOHIDTransport` and creates a `WheelDriver` for a discovered device.
-    public func openDriver(for wheel: DiscoveredWheel) throws -> WheelDriver {
-        if rawDevicesLock.value[wheel.id] == nil {
-            _ = scanConnectedDevices()
+    /// Identifies one physical controller across its several HID interfaces.
+    private struct PhysicalDeviceKey: Hashable {
+        let vendorID: UInt16
+        let productID: UInt16
+        let locationID: UInt32
+
+        init(_ info: HIDDeviceInfo) {
+            vendorID = info.vendorID
+            productID = info.productID
+            locationID = info.locationID
         }
-        guard let box = rawDevicesLock.value[wheel.id] else {
+    }
+
+    /// Ranks a device's HID interfaces; the Generic Desktop one is the usable wheel interface.
+    private static func interfaceScore(_ info: HIDDeviceInfo) -> Int {
+        var score = 0
+        if info.primaryUsagePage == HIDUsage.pageGenericDesktop { score += 100 }
+        if info.primaryUsagePage == HIDUsage.pageSimulation { score += 90 }
+        switch info.primaryUsage {
+        case HIDUsage.gdJoystick, HIDUsage.gdWheel, HIDUsage.gdMultiAxisController:
+            score += 10
+        case HIDUsage.gdGamePad:
+            score += 5
+        default:
+            break
+        }
+        if info.maxOutputReportSize > 0 { score += 1 }
+        return score
+    }
+
+    /// Re-resolves a previously discovered wheel against the live device set.
+    ///
+    /// Preference order is exact registry ID, then same vendor/product at the same USB
+    /// location, then same vendor/product anywhere. The fallbacks are what survive a
+    /// re-enumeration: when Wine resets the G29 on USB, macOS assigns a brand new registry
+    /// ID and the old `IOHIDDevice` is dead, which is where `kIOReturnBadArgument` came from.
+    private func resolveDevice(for wheel: DiscoveredWheel) -> (device: IOHIDDevice, info: HIDDeviceInfo)? {
+        func lookup() -> (IOHIDDevice, HIDDeviceInfo)? {
+            let raw = rawDevicesLock.value
+            if let box = raw[wheel.id] {
+                return (box.device, IOHIDTransport.extractDeviceInfo(box.device))
+            }
+            let current = devicesLock.value
+            let sameLocation = current.first {
+                $0.info.vendorID == wheel.info.vendorID
+                    && $0.info.productID == wheel.info.productID
+                    && $0.info.locationID == wheel.info.locationID
+            }
+            let match = sameLocation ?? current.first {
+                $0.info.vendorID == wheel.info.vendorID && $0.info.productID == wheel.info.productID
+            }
+            if let match, let box = raw[match.info.registryID] {
+                return (box.device, match.info)
+            }
+            return nil
+        }
+
+        if let found = lookup() { return found }
+        // Nothing cached matched — the device set may have changed under us.
+        _ = scanConnectedDevices()
+        return lookup()
+    }
+
+    /// Opens a real `IOHIDTransport` and creates a `WheelDriver` for a discovered device.
+    ///
+    /// Always re-resolves against the live device set first, so selecting a wheel after a
+    /// USB re-enumeration binds the new service rather than reopening a dead handle.
+    public func openDriver(for wheel: DiscoveredWheel) throws -> WheelDriver {
+        _ = scanConnectedDevices()
+        guard let (device, info) = resolveDevice(for: wheel) else {
             throw HIDTransportError.notOpen
         }
-        let transport = IOHIDTransport(device: box.device)
+        if info.registryID != wheel.info.registryID {
+            logNotice(.hid, """
+                \(wheel.model.displayName) re-enumerated \
+                (registry 0x\(String(info.registryID, radix: 16)) replaces \
+                0x\(String(wheel.info.registryID, radix: 16))); binding the new device
+                """)
+        }
+        let transport = IOHIDTransport(device: device)
         try transport.open()
         return Self.makeDriver(model: wheel.model, transport: transport)
     }
 
     /// Starts hot-plug monitoring on the main run loop.
+    ///
+    /// Registers the matching/removal callbacks on the shared manager, which stays open
+    /// afterwards; `stopMonitoring()` only unregisters, it does not close the manager.
     public func startMonitoring(onChange: (@Sendable ([DiscoveredWheel]) -> Void)? = nil) {
-        stopMonitoring()
         changeCallback.set(onChange)
-        let mgr = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatchingMultiple(mgr, Self.matchingDictionaries as CFArray)
+        let mgr = sharedManager()
+        guard !monitoringLock.withLock({ running -> Bool in
+            if running { return true }
+            running = true
+            return false
+        }) else {
+            // Already monitoring; just hand the caller the current list.
+            onChange?(devicesLock.value)
+            return
+        }
+
         let context = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(mgr, Self.deviceChangedCallback, context)
         IOHIDManagerRegisterDeviceRemovalCallback(mgr, Self.deviceChangedCallback, context)
         IOHIDManagerScheduleWithRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        _ = IOHIDManagerOpen(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-        manager = mgr
         let list = scanConnectedDevices()
+        logInfo(.hid, "HID hot-plug monitoring started (\(list.count) wheel(s) attached)")
         onChange?(list)
     }
 
     public func stopMonitoring() {
-        guard let mgr = manager else { return }
-        IOHIDManagerUnscheduleFromRunLoop(mgr, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        _ = IOHIDManagerClose(mgr, IOOptionBits(kIOHIDOptionsTypeNone))
-        manager = nil
+        guard monitoringLock.withLock({ running -> Bool in
+            let prev = running
+            running = false
+            return prev
+        }) else { return }
+        guard let box = managerLock.value else { return }
+        IOHIDManagerRegisterDeviceMatchingCallback(box.manager, nil, nil)
+        IOHIDManagerRegisterDeviceRemovalCallback(box.manager, nil, nil)
+        IOHIDManagerUnscheduleFromRunLoop(box.manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        // The manager itself stays open: it owns the IOHIDDevice references already handed out.
     }
 
     private static let deviceChangedCallback: IOHIDDeviceCallback = { context, _, _, _ in

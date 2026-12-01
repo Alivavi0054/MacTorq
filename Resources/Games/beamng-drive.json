@@ -1,0 +1,15 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "BeamNG.drive — Rally / Off-Road",
+  "executableName" : "BeamNG.drive.x64.exe",
+  "id" : "beamng-drive",
+  "knownIssues" : [
+    "Enable OutGauge (:4445) and MotionSim (:4444) in Options > Other for full telemetry-driven haptics.",
+    "Supports both D3DMetal and DXMT renderers."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "BeamNG.drive",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 284160,
+  "telemetrySource" : "beamng"
+}

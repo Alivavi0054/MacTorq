@@ -190,6 +190,9 @@ public struct F1SessionInfo: Sendable, Equatable {
     public var trackLength: UInt16 = 0
     public var sessionType: UInt8 = 0
     public var trackID: Int8 = -1
+    /// Track name for sims that send one as text (Assetto Corsa); F1 identifies the
+    /// circuit by `trackID` only.
+    public var trackName: String = ""
     public var formula: UInt8 = 0
     public var sessionTimeLeft: UInt16 = 0
     public var sessionDuration: UInt16 = 0
@@ -201,6 +204,27 @@ public struct F1SessionInfo: Sendable, Equatable {
 }
 
 /// Events relevant to force feedback; everything else is kept as its 4-letter code.
+/// Player-car fields of the `LapData` packet (ID 2): where on the lap the car is, and its
+/// lap timing. The per-car stride grew from 50 to 57 bytes in format 2024 (minutes parts for
+/// the gap fields and the speed-trap fields), which moves `lapDistance` from offset 18 to 20.
+public struct F1LapData: Sendable, Equatable {
+    public var lastLapTimeMs: UInt32 = 0
+    public var currentLapTimeMs: UInt32 = 0
+    /// Metres from the start line; negative before the car first crosses it.
+    public var lapDistance: Float = 0
+    public var totalDistance: Float = 0
+    public var currentLapNum: UInt8 = 0
+    /// 0 = none, 1 = pitting, 2 = in pit area.
+    public var pitStatus: UInt8 = 0
+    public var sector: UInt8 = 0
+    public var currentLapInvalid: UInt8 = 0
+
+    public init() {}
+
+    static func stride(format: UInt16) -> Int { format >= 2024 ? 57 : 50 }
+    static func distanceOffset(format: UInt16) -> Int { format >= 2024 ? 20 : 18 }
+}
+
 public enum F1Event: Sendable, Equatable {
     case sessionStarted
     case sessionEnded
@@ -227,13 +251,14 @@ public enum F1Packet: Sendable, Equatable {
     case carTelemetry(F1PacketHeader, F1CarTelemetry, suggestedGear: Int8)
     case carStatus(F1PacketHeader, F1CarStatus)
     case session(F1PacketHeader, F1SessionInfo)
+    case lapData(F1PacketHeader, F1LapData)
     case event(F1PacketHeader, F1Event)
     /// A valid packet type MacTorq does not decode (lap data, participants, ...).
     case ignored(F1PacketHeader)
 
     public var header: F1PacketHeader {
         switch self {
-        case let .motion(h, _), let .motionEx(h, _), let .carTelemetry(h, _, _), let .carStatus(h, _),
+        case let .motion(h, _), let .motionEx(h, _), let .carTelemetry(h, _, _), let .carStatus(h, _), let .lapData(h, _),
              let .session(h, _), let .event(h, _), let .ignored(h): h
         }
     }
@@ -249,7 +274,8 @@ public enum F1ParseError: Error, Equatable, CustomStringConvertible {
     public var description: String {
         switch self {
         case let .tooShort(n): "datagram too short (\(n) bytes)"
-        case let .unsupportedFormat(f): "unsupported packet format \(f) — set UDP Format to 2025 in the game"
+        case let .unsupportedFormat(f):
+            "unsupported packet format \(f) — set UDP Format to 2023 or later in the game"
         case let .unknownPacketID(i): "unknown packet id \(i)"
         case let .truncated(id, n): "\(id) packet truncated (\(n) bytes)"
         case let .badPlayerIndex(i): "invalid player car index \(i)"
@@ -259,7 +285,29 @@ public enum F1ParseError: Error, Equatable, CustomStringConvertible {
 
 public enum F1TelemetryParser {
     public static let defaultPort: UInt16 = 20777
-    public static let supportedFormats: ClosedRange<UInt16> = 2023...2025
+
+    /// Packet formats this parser decodes.
+    ///
+    /// The 29-byte header and the per-car strides used below were introduced in format
+    /// 2023 and are unchanged through 2025, so 2023/2024/2025 all decode with one set of
+    /// offsets. F1 25 with the 2026 Season expansion advertises `packetFormat = 2026`
+    /// while still emitting the 2025 layout (new fields, if any, are appended and ignored
+    /// by `layoutFormat`), so newer formats are accepted optimistically up to 2030.
+    ///
+    /// Formats 2020...2022 are deliberately **not** accepted: their header is 24 bytes and
+    /// their per-car strides differ, so decoding them here would silently produce garbage
+    /// steering/force values rather than a clear error.
+    public static let supportedFormats: ClosedRange<UInt16> = 2023...2030
+
+    /// Newest format whose struct layout this parser implements.
+    static let newestKnownLayout: UInt16 = 2025
+
+    /// Maps an advertised packet format onto the struct layout used to decode it.
+    /// Formats newer than `newestKnownLayout` are read with the newest known layout and
+    /// any bytes appended by the newer revision are ignored.
+    static func layoutFormat(_ format: UInt16) -> UInt16 {
+        min(format, newestKnownLayout)
+    }
 
     /// Minimum datagram sizes (header included) for the decoded packet types.
     static func minimumSize(_ id: F1PacketID, format: UInt16) -> Int {
@@ -270,9 +318,23 @@ public enum F1TelemetryParser {
         case .carTelemetry: return h + cars * F1CarTelemetry.size + 3
         case .carStatus: return h + cars * F1CarStatus.size
         case .session: return h + F1SessionInfo.prefixSize
+        case .lapData: return h + cars * F1LapData.stride(format: format)
         case .event: return h + 4
         default: return h
         }
+    }
+
+    /// Cheap check for "this datagram is an F1 telemetry packet", used to route datagrams
+    /// on the shared telemetry port.
+    ///
+    /// The BeamNG OutGauge parser accepts *any* datagram over its minimum size, so an F1
+    /// packet that fails to decode must never be offered to it — it would read F1 bytes as
+    /// floats and feed garbage into the force-feedback pipeline.
+    public static func looksLikeF1Datagram(_ data: UnsafeRawBufferPointer) -> Bool {
+        guard data.count >= F1PacketHeader.size else { return false }
+        var r = ByteReader(data)
+        guard let format = try? r.u16() else { return false }
+        return supportedFormats.contains(format)
     }
 
     public static func parseHeader(_ r: inout ByteReader) throws -> F1PacketHeader {
@@ -290,8 +352,15 @@ public enum F1TelemetryParser {
         guard supportedFormats.contains(header.packetFormat) else {
             throw F1ParseError.unsupportedFormat(header.packetFormat)
         }
-        guard let id = header.kind else { throw F1ParseError.unknownPacketID(header.packetID) }
-        guard data.count >= minimumSize(id, format: header.packetFormat) else {
+        // A packet ID this build does not know, inside an otherwise valid header, means the
+        // game revision added a packet type (F1 25's 2026 expansion does exactly this).
+        // The header already proved this is an F1 datagram, so skip it rather than failing:
+        // a thrown error here used to send the datagram down the BeamNG fallback path.
+        guard let id = header.kind else { return .ignored(header) }
+        // Decode with the newest layout we implement; a newer format's extra trailing
+        // bytes are simply left unread.
+        let layout = layoutFormat(header.packetFormat)
+        guard data.count >= minimumSize(id, format: layout) else {
             throw F1ParseError.truncated(id, data.count)
         }
         let player = Int(header.playerCarIndex)
@@ -403,6 +472,26 @@ public enum F1TelemetryParser {
             s.isSpectating = try r.u8()
             s.spectatorCarIndex = try r.u8()
             return .session(header, s)
+
+        case .lapData:
+            let stride = F1LapData.stride(format: layout)
+            try seekToCar(stride)
+            let base = F1PacketHeader.size + player * stride
+            let dist = base + F1LapData.distanceOffset(format: layout)
+            var l = F1LapData()
+            l.lastLapTimeMs = try r.u32()
+            l.currentLapTimeMs = try r.u32()
+            try r.seek(to: dist)
+            l.lapDistance = try r.f32()
+            l.totalDistance = try r.f32()
+            _ = try r.f32() // safetyCarDelta
+            _ = try r.u8() // carPosition
+            l.currentLapNum = try r.u8()
+            l.pitStatus = try r.u8()
+            _ = try r.u8() // numPitStops
+            l.sector = try r.u8()
+            l.currentLapInvalid = try r.u8()
+            return .lapData(header, l)
 
         case .event:
             let code = String(decoding: try r.u8Array(4), as: UTF8.self)

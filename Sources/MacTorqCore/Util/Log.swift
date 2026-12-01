@@ -30,7 +30,7 @@ public enum LogLevel: Int, Comparable, Codable, Sendable, CaseIterable {
 
 /// Subsystem that produced a log entry; used for filtering in the Diagnostics view.
 public enum LogCategory: String, Codable, Sendable, CaseIterable {
-    case engine, hid, ffb, telemetry, bridge, crossover, presets, app
+    case engine, hid, ffb, telemetry, bridge, crossover, presets, app, runtime, setup, coach
 }
 
 public struct LogEntry: Identifiable, Sendable, Codable, Equatable {

@@ -13,7 +13,7 @@ public struct ClippingMeterView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Live FFB Torque & Clipping Meter", systemImage: "waveform.path.ecg")
+                Label("Force Feedback Output", systemImage: "waveform.path.ecg")
                     .font(.headline)
                 Spacer()
                 if snapshot.clipped || snapshot.clipLevel > 0.25 {
@@ -21,7 +21,7 @@ public struct ClippingMeterView: View {
                         .font(.caption.bold())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(Color.red.opacity(0.85))
+                        .background(Theme.danger.opacity(0.9))
                         .foregroundStyle(.white)
                         .clipShape(Capsule())
                 } else {
@@ -29,8 +29,8 @@ public struct ClippingMeterView: View {
                         .font(.caption.bold())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
-                        .background(Color.green.opacity(0.2))
-                        .foregroundStyle(.green)
+                        .background(Theme.live.opacity(0.2))
+                        .foregroundStyle(Theme.live)
                         .clipShape(Capsule())
                 }
                 Button("Reset Peak", action: onReset)
@@ -50,7 +50,7 @@ public struct ClippingMeterView: View {
 
                 ZStack(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 6)
-                        .fill(Color.secondary.opacity(0.15))
+                        .fill(Theme.well)
 
                     // Soft-knee markers
                     Rectangle()
@@ -128,7 +128,7 @@ public struct ClippingMeterView: View {
                     if idx == 0 { reqPath.move(to: CGPoint(x: x, y: y)) }
                     else { reqPath.addLine(to: CGPoint(x: x, y: y)) }
                 }
-                ctx.stroke(reqPath, with: .color(.orange.opacity(0.5)), lineWidth: 1.2)
+                ctx.stroke(reqPath, with: .color(Theme.waiting.opacity(0.6)), lineWidth: 1.2)
 
                 // Output torque (bright cyan)
                 var outPath = Path()
@@ -138,19 +138,40 @@ public struct ClippingMeterView: View {
                     if idx == 0 { outPath.move(to: CGPoint(x: x, y: y)) }
                     else { outPath.addLine(to: CGPoint(x: x, y: y)) }
                 }
-                ctx.stroke(outPath, with: .color(.cyan), lineWidth: 2.0)
+                // Translucent fill under the output trace, then the trace itself.
+                var fillPath = outPath
+                fillPath.addLine(to: CGPoint(x: CGFloat(samples.count - 1) * stepX, y: midY))
+                fillPath.addLine(to: CGPoint(x: 0, y: midY))
+                fillPath.closeSubpath()
+                ctx.fill(fillPath, with: .linearGradient(
+                    Gradient(colors: [Theme.steering.opacity(0.35), Theme.steering.opacity(0.03)]),
+                    startPoint: CGPoint(x: 0, y: 0),
+                    endPoint: CGPoint(x: 0, y: size.height)
+                ))
+                ctx.stroke(outPath, with: .color(Theme.steering), lineWidth: 2.0)
             }
             .frame(height: 110)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.25)))
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Theme.well)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Theme.steering.opacity(0.22), lineWidth: 1)
+            )
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .card(accent: cardAccent)
+    }
+
+    /// Tints the whole panel by current headroom, so clipping is visible peripherally.
+    private var cardAccent: Color {
+        snapshot.clipped || snapshot.clipLevel > 0.25 ? Theme.danger : Theme.load(abs(snapshot.outputTorque))
     }
 
     private func barColor(_ mag: Double, knee: Double, ceiling: Double) -> Color {
-        if mag >= ceiling - 0.005 { return .red }
-        if mag >= knee { return .orange }
-        return .cyan
+        if mag >= ceiling - 0.005 { return Theme.danger }
+        if mag >= knee { return Theme.waiting }
+        return Theme.steering
     }
 
     private func metricPill(_ label: String, _ value: String) -> some View {
@@ -161,5 +182,11 @@ public struct ClippingMeterView: View {
             Text(value)
                 .font(.system(.caption, design: .monospaced).bold())
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Theme.well)
+        )
     }
 }

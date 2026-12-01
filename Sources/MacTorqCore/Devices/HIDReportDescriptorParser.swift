@@ -499,19 +499,28 @@ public enum HIDReportDescriptorParser {
         // 1. Steering: Sim.Steering -> GD.Wheel -> primary GD.X
         layout.steeringElement = layout.simSteeringElement ?? layout.axisWheel ?? layout.axisX
 
-        // 2. Throttle (Gas): Sim.Accelerator -> GD.Y (Axis.Y)
-        layout.throttleElement = layout.simAcceleratorElement ?? layout.axisY
-
-        // 3. Brake: Sim.Brake -> GD.Rz (Axis.Rz).
+        // 2. Brake: Sim.Brake -> GD.Rz (Axis.Rz).
         //    Only fall back to GD.Z when the device has no Sim.Brake and no GD.Rz at all (e.g. a 2-pedal generic controller).
         layout.brakeElement = layout.simBrakeElement ?? layout.axisRz ?? layout.axisZ
-
-        // 4. Clutch: Sim.Clutch -> secondary GD.X (Axis.X) -> GD.Slider (Axis.Slider) -> GD.Z (when not used as Brake) -> GD.Rx -> GD.Ry
         let unusedAxisZ = (layout.brakeElement?.cookie != layout.axisZ?.cookie) ? layout.axisZ : nil
+
+        // 3. Throttle (Gas):
+        //    - Sim.Accelerator (0x02:0xBB) if present.
+        //    - On real Logitech G29 / G27 / G25 descriptors (`09 30` X Steering, `09 32` Z Byte 6, `09 35` Rz Byte 7, `09 31` Y Byte 8),
+        //      Byte 6 (1st pedal byte, physical Gas/Throttle) is tagged with `Usage (Z)` (0x32) while Byte 8 (3rd pedal byte, physical Clutch)
+        //      is tagged with `Usage (Y)` (0x31). When `unusedAxisZ` is present alongside `axisRz`, `unusedAxisZ` is Throttle.
+        //    - Otherwise fall back to `GD.Y` (0x31).
+        layout.throttleElement = layout.simAcceleratorElement ?? unusedAxisZ ?? layout.axisY
+
+        // 4. Clutch:
+        //    - Sim.Clutch -> secondary GD.X -> GD.Slider -> unused GD.Y (Byte 8 on Logitech G29 when GD.Z is Throttle) -> unused GD.Z -> GD.Rx -> GD.Ry
+        let unusedAxisY = (layout.throttleElement?.cookie != layout.axisY?.cookie) ? layout.axisY : nil
+        let remainingAxisZ = (layout.throttleElement?.cookie != unusedAxisZ?.cookie) ? unusedAxisZ : nil
         layout.clutchElement = layout.simClutchElement
             ?? layout.axisSecondaryX
             ?? layout.axisSlider
-            ?? unusedAxisZ
+            ?? unusedAxisY
+            ?? remainingAxisZ
             ?? layout.axisRx
             ?? layout.axisRy
 
@@ -528,12 +537,11 @@ public enum HIDReportDescriptorParser {
         case .auto:
             switch role {
             case .throttle:
-                return layout.simAcceleratorElement ?? layout.axisY ?? layout.throttleElement
+                return layout.throttleElement ?? layout.simAcceleratorElement ?? layout.axisZ ?? layout.axisY
             case .brake:
-                return layout.simBrakeElement ?? layout.axisRz ?? layout.brakeElement
+                return layout.brakeElement ?? layout.simBrakeElement ?? layout.axisRz
             case .clutch:
-                let unusedZ = (layout.brakeElement?.cookie != layout.axisZ?.cookie) ? layout.axisZ : nil
-                return layout.simClutchElement ?? layout.axisSecondaryX ?? layout.axisSlider ?? unusedZ ?? layout.clutchElement
+                return layout.clutchElement ?? layout.simClutchElement ?? layout.axisSecondaryX ?? layout.axisSlider ?? layout.axisY
             }
         case .axisY:
             return layout.axisY ?? layout.simAcceleratorElement
@@ -544,17 +552,17 @@ public enum HIDReportDescriptorParser {
         case .axisSlider:
             return layout.axisSlider ?? layout.axisSecondaryX ?? layout.clutchElement
         case .axisZ:
-            return layout.axisZ ?? layout.clutchElement
+            return layout.axisZ ?? layout.throttleElement ?? layout.clutchElement
         case .axisRx:
             return layout.axisRx
         case .axisRy:
             return layout.axisRy
         case .simAccelerator:
-            return layout.simAcceleratorElement ?? layout.axisY
+            return layout.simAcceleratorElement ?? layout.throttleElement
         case .simBrake:
             return layout.simBrakeElement ?? layout.axisRz
         case .simClutch:
-            return layout.simClutchElement ?? layout.axisSecondaryX ?? layout.axisSlider ?? layout.axisZ
+            return layout.simClutchElement ?? layout.clutchElement
         case .pedalIndex0:
             return layout.pedalAxisElements.indices.contains(0) ? layout.pedalAxisElements[0] : layout.throttleElement
         case .pedalIndex1:
@@ -593,7 +601,7 @@ public enum HIDReportDescriptorParser {
         let clSource: PedalAxisSource
         switch settings.profile {
         case .logitechG29G920:
-            thSource = settings.throttleSource == .auto ? .axisY : settings.throttleSource
+            thSource = settings.throttleSource
             brSource = settings.brakeSource == .auto ? .axisRz : settings.brakeSource
             clSource = settings.clutchSource
         case .auto, .standardHID, .custom:
@@ -671,11 +679,15 @@ public enum HIDReportDescriptorParser {
                 case .brake: return axisRz
                 case .clutch: return axisClutch
                 }
-            case .axisY, .simAccelerator, .pedalIndex0:
+            case .axisZ:
+                return role == .throttle ? axisY : axisClutch
+            case .axisY:
+                return role == .clutch ? axisClutch : axisY
+            case .simAccelerator, .pedalIndex0:
                 return axisY
             case .axisRz, .simBrake, .pedalIndex1:
                 return axisRz
-            case .axisX, .axisSlider, .axisZ, .simClutch, .pedalIndex2:
+            case .axisX, .axisSlider, .simClutch, .pedalIndex2:
                 return axisClutch
             case .axisRx, .axisRy:
                 return axisClutch

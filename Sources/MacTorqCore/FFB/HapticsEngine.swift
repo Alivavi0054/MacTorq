@@ -12,6 +12,9 @@ public struct TelemetrySnapshot: Sendable, Equatable {
     public var lastPacketNs: UInt64 = 0
     public var lastMotionExNs: UInt64 = 0
     public var lastTelemetryNs: UInt64 = 0
+    public var lap = F1LapData()
+    /// When lap timing last arrived; 0 for sims that send none (BeamNG).
+    public var lastLapDataNs: UInt64 = 0
     public var collisionCounter: UInt64 = 0
     public var packetCount: UInt64 = 0
 
@@ -80,6 +83,9 @@ public final class TelemetryState: @unchecked Sendable {
                 s.carStatus = cs
             case let .session(_, sess):
                 s.session = sess
+            case let .lapData(_, l):
+                s.lap = l
+                s.lastLapDataNs = nowNs
             case let .event(hdr, ev):
                 switch ev {
                 case let .collision(v1, v2):
@@ -462,11 +468,18 @@ public struct HapticsEngine: Sendable {
     }
 
     /// Applies deadband compensation (`minimumForce`) to a normalised torque command.
+    ///
+    /// The boost fades in over the first `minimumForceRamp` of request. A hard step at zero
+    /// flips the output between ±minimumForce whenever the game's force crosses centre,
+    /// which rocks the wheel back and forth on straights.
     @inline(__always)
     public static func applyMinimumForce(_ torque: Double, minimumForce: Double) -> Double {
         let minF = clamp(minimumForce, 0, 0.2)
-        guard minF > 0, abs(torque) > 1e-4 else { return torque }
-        let mag = minF + (1.0 - minF) * min(1.0, abs(torque))
+        guard minF > 0 else { return torque }
+        let a = min(1.0, abs(torque))
+        let mag = a + minF * (1.0 - a) * min(1.0, a / minimumForceRamp)
         return torque < 0 ? -mag : mag
     }
+
+    static let minimumForceRamp = 0.05
 }

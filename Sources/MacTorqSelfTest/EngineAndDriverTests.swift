@@ -26,6 +26,154 @@ let engineAndDriverSuites: [TestSuite] = [
             state.ingest(collDecoded, nowNs: nowNs)
             t.equal(state.snapshot().collisionCounter, 1)
         },
+        test("accepts F1 25 packetFormat 2026 (2026 Season expansion) and marks the snapshot fresh") { t in
+            // F1 25 with the 2026 Season expansion advertises packetFormat = 2026 / gameYear = 26
+            // while still emitting the 2025 struct layout. Every such datagram must decode.
+            func reformat(_ packet: F1Packet) -> [UInt8] {
+                var raw = TelemetrySimulator.encodeDatagram(packet)
+                raw[0] = 0xEA // 2026 = 0x07EA, little-endian
+                raw[1] = 0x07
+                raw[2] = 26   // gameYear
+                return raw
+            }
+
+            let packets = TelemetrySimulator.makeDemoPackets(
+                timeSeconds: 7.5, sessionUID: 0x2026_2026, frameIdentifier: 2026
+            )
+            let state = TelemetryState()
+            let nowNs: UInt64 = 20_000_000_000
+            for pkt in packets {
+                let decoded = try F1TelemetryParser.parse(reformat(pkt))
+                t.equal(decoded.header.packetFormat, 2026)
+                t.equal(decoded.header.gameYear, 26)
+                state.ingest(decoded, nowNs: nowNs)
+            }
+
+            let snap = state.snapshot()
+            t.expect(snap.isFresh(nowNs: nowNs + 50_000_000), "2026 packets must mark telemetry fresh")
+            t.expect(snap.hasMotionEx, "2026 motionEx must decode")
+            t.equal(snap.header?.sessionUID, 0x2026_2026)
+            t.expect(snap.carTelemetry.speedKph > 60, "2026 carTelemetry must decode with the 2025 layout")
+            t.equal(snap.carStatus.maxRPM, 13_000)
+
+            // Trailing bytes appended by a newer revision must be tolerated, not rejected.
+            let padded = reformat(packets[packets.count - 1]) + [UInt8](repeating: 0xAB, count: 32)
+            let paddedDecoded = try F1TelemetryParser.parse(padded)
+            t.equal(paddedDecoded.header.packetFormat, 2026)
+
+            // 2022 and older use a 24-byte header and different strides: reject, never misdecode.
+            var old = TelemetrySimulator.encodeDatagram(packets[0])
+            old[0] = 0xE6 // 2022 = 0x07E6
+            old[1] = 0x07
+            t.throwsError({ _ = try F1TelemetryParser.parse(old) }, "format 2022 must be rejected")
+        },
+        test("setDriver releases the previous transport before binding the replacement") { t in
+            // Regression: the old IOHIDDevice used to stay open and scheduled on the run loop
+            // until the driver happened to be deallocated, so re-selecting the active wheel
+            // opened a second handle on the same device and failed with 0xE00002C2.
+            let g29 = try t.unwrap(WheelCatalog.model(id: "logitech.g29"))
+            let firstTransport = MockHIDTransport(info: HIDDeviceInfo(
+                registryID: 0x1000, vendorID: 0x046D, productID: 0xC24F, product: "Logitech G29"
+            ))
+            let secondTransport = MockHIDTransport(info: HIDDeviceInfo(
+                registryID: 0x2000, vendorID: 0x046D, productID: 0xC24F, product: "Logitech G29"
+            ))
+            let first = LogitechClassicDriver(model: g29, transport: firstTransport)
+            let second = LogitechClassicDriver(model: g29, transport: secondTransport)
+
+            let engine = FFBEngine(initialDriver: first)
+            t.equal(firstTransport.closeCount, 0, "initial driver must not be closed")
+
+            engine.setDriver(second)
+            t.equal(firstTransport.closeCount, 1, "previous transport must be closed exactly once")
+            t.equal(secondTransport.closeCount, 0, "new transport must stay open")
+            t.expect(engine.activeDriver === second, "new driver must be active")
+
+            // Re-selecting the already-active driver must not close the device out from under itself.
+            engine.setDriver(second)
+            t.equal(secondTransport.closeCount, 0, "re-selecting the active driver must not close it")
+            t.expect(engine.activeDriver === second)
+        },
+        test("an undecodable F1 datagram is never reinterpreted as BeamNG OutGauge") { t in
+            // Regression for a SIGTRAP crash when entering Time Trial. An F1 packet the
+            // parser rejected fell through to BeamNGTelemetryParser, which accepts any
+            // datagram over 92 bytes, so F1 bytes were read as OutGauge floats and
+            // `Int(og.rpm.rounded())` trapped on a garbage value.
+            let engine = FFBEngine()
+
+            // A valid 2026 header carrying a packet ID no build knows yet.
+            var future = TelemetrySimulator.encodeDatagram(
+                .carTelemetry(F1PacketHeader(packetID: F1PacketID.carTelemetry.rawValue), F1CarTelemetry(), suggestedGear: 3)
+            )
+            future[0] = 0xEA; future[1] = 0x07   // packetFormat 2026
+            future[5] = 99                       // unknown packet ID
+            future.withUnsafeBytes { engine.handleTelemetryDatagram($0, nowNs: 1_000_000_000) }
+            // Forward compatibility: a known-format header with an unknown ID still counts
+            // as the game talking, so telemetry must read as fresh rather than crash.
+            t.expect(engine.telemetryState.snapshot().isFresh(nowNs: 1_050_000_000),
+                     "unknown packet ID inside a valid header must be ignored, not rejected")
+
+            // A truncated F1 datagram: large enough for OutGauge, too short for its packet.
+            var truncated = [UInt8](repeating: 0, count: 400)
+            truncated[0] = 0xEA; truncated[1] = 0x07
+            truncated[5] = F1PacketID.carTelemetry.rawValue
+            truncated.withUnsafeBytes { engine.handleTelemetryDatagram($0, nowNs: 2_000_000_000) }
+
+            // Float bit patterns that trap under `Int(_:)`: NaN, +inf, -inf, and huge.
+            for pattern: UInt32 in [0x7FC0_0000, 0x7F80_0000, 0xFF80_0000, 0xFF7F_FFFF, 0x7F7F_FFFF] {
+                var hostile = [UInt8](repeating: 0, count: 200)
+                hostile[0] = 0xEA; hostile[1] = 0x07
+                hostile[5] = F1PacketID.motion.rawValue
+                for offset in stride(from: 8, to: 196, by: 4) {
+                    hostile[offset + 0] = UInt8(pattern & 0xFF)
+                    hostile[offset + 1] = UInt8((pattern >> 8) & 0xFF)
+                    hostile[offset + 2] = UInt8((pattern >> 16) & 0xFF)
+                    hostile[offset + 3] = UInt8((pattern >> 24) & 0xFF)
+                }
+                hostile.withUnsafeBytes { engine.handleTelemetryDatagram($0, nowNs: 3_000_000_000) }
+            }
+
+            // Same hostile floats routed straight at the BeamNG OutGauge decoder, which is
+            // where the trapping conversions actually lived.
+            for pattern: UInt32 in [0x7FC0_0000, 0xFF80_0000, 0xFF7F_FFFF] {
+                var og = [UInt8](repeating: 0, count: 96)
+                for offset in stride(from: 12, to: 92, by: 4) {
+                    og[offset + 0] = UInt8(pattern & 0xFF)
+                    og[offset + 1] = UInt8((pattern >> 8) & 0xFF)
+                    og[offset + 2] = UInt8((pattern >> 16) & 0xFF)
+                    og[offset + 3] = UInt8((pattern >> 24) & 0xFF)
+                }
+                og.withUnsafeBytes { engine.handleBeamNGDatagram($0, nowNs: 4_000_000_000) }
+            }
+
+            // Reaching here without trapping is the assertion; confirm the engine still works.
+            let good = TelemetrySimulator.makeDemoPackets(timeSeconds: 1, sessionUID: 7, frameIdentifier: 1)
+            for pkt in good {
+                var raw = TelemetrySimulator.encodeDatagram(pkt)
+                raw[0] = 0xEA; raw[1] = 0x07
+                raw.withUnsafeBytes { engine.handleTelemetryDatagram($0, nowNs: 5_000_000_000) }
+            }
+            let snap = engine.telemetryState.snapshot()
+            t.expect(snap.isFresh(nowNs: 5_050_000_000), "engine must still ingest good packets")
+            t.expect(snap.carTelemetry.speedKph > 60, "good telemetry must survive the hostile input")
+        },
+        test("non-trapping numeric conversions clamp instead of crashing") { t in
+            t.equal(safeInt(Double.nan), 0)
+            t.equal(safeInt(Double.infinity), Int.max)
+            t.equal(safeInt(-Double.infinity), Int.min)
+            t.equal(safeInt(Float.greatestFiniteMagnitude), Int.max)
+            t.equal(safeInt(-Float.greatestFiniteMagnitude), Int.min)
+            t.equal(safeInt(42.9), 42)
+            t.equal(safeRoundedInt(42.6), 43)
+            t.equal(safeRoundedInt(Double.nan), 0)
+            t.equal(finiteOr(Double.nan), 0)
+            t.equal(finiteOr(Double.nan, 7), 7)
+            t.equal(finiteOr(3.5), 3.5)
+            // UInt16(clamping:) around a trapping Int(_:) is the pattern this replaces.
+            t.equal(UInt16(clamping: max(0, safeRoundedInt(Double.nan))), 0)
+            t.equal(UInt16(clamping: max(0, safeRoundedInt(-Double.infinity))), 0)
+            t.equal(UInt16(clamping: max(0, safeRoundedInt(Double.infinity))), UInt16.max)
+        },
         test("HapticsEngine synthesizes SAT, understeer drop-off, and all 9 haptic layers") { t in
             var engine = HapticsEngine(sampleRateHz: 500)
             var preset = FactoryPresets.generic
@@ -251,6 +399,17 @@ let engineAndDriverSuites: [TestSuite] = [
             // Verify LED bar command 0xF8 0x12 0x07 (3 of 5 LEDs)
             t.expect(mock.writes.contains { $0.bytes == [0xF8, 0x12, 0x07, 0x00, 0x00, 0x00, 0x00] })
 
+            // An unchanged force level is not re-sent; a new level or a stop is.
+            let forceWrites = { mock.writes.filter { $0.bytes.first == 0x11 }.count }
+            let before = forceWrites()
+            try drv.setTorque(0.5)
+            t.equal(forceWrites(), before, "unchanged level skipped")
+            try drv.setTorque(0.6)
+            t.equal(forceWrites(), before + 1, "new level sent")
+            try drv.stopAllForces()
+            try drv.setTorque(0.6)
+            t.equal(forceWrites(), before + 2, "same level re-sent after a stop")
+
             // Decode standard 8-byte classic G29/G27 input report
             let report: [UInt8] = [0x08, 0x01, 0x00, 0x00, 0x80, 0x00, 0xFF, 0x80]
             let sample = try t.unwrap(report.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
@@ -267,43 +426,68 @@ let engineAndDriverSuites: [TestSuite] = [
             t.near(restingSample.brake, 0.0, tolerance: 0.001)
             t.near(restingSample.clutch, 0.0, tolerance: 0.001)
         },
-        test("Logitech G29 and G920 HID descriptors map Y->Throttle, Rz->Brake, X/Slider->Clutch with 0% unpressed") { t in
-            // Logitech G29 / G920 HID Report Descriptor:
-            // - Steering: 16-bit Generic Desktop X (0x30), Logical 0..65535 (encoded via 0x26 0xFF 0xFF)
-            // - Throttle: 8-bit Generic Desktop Y (0x31), Logical 0..255 (encoded via 0x25 0xFF)
-            // -Clutch (Slider / secondary X): 8-bit Generic Desktop Slider (0x36) / X (0x30), Logical 0..255
-            // - Brake: 8-bit Generic Desktop Rz (0x35), Logical 0..255
-            let logitechDescriptor: [UInt8] = [
-                0x05, 0x01,       // Usage Page (Generic Desktop)
-                0x09, 0x04,       // Usage (Joystick)
-                0xA1, 0x01,       // Collection (Application)
-                0x09, 0x30,       //   Usage (X - Steering)
-                0x15, 0x00,       //   Logical Minimum (0)
-                0x26, 0xFF, 0xFF, //   Logical Maximum (65535)
-                0x75, 0x10,       //   Report Size (16)
-                0x95, 0x01,       //   Report Count (1)
-                0x81, 0x02,       //   Input (Data,Var,Abs)
-                0x09, 0x31,       //   Usage (Y - Throttle / Gas)
-                0x09, 0x36,       //   Usage (Slider - Clutch)
-                0x09, 0x35,       //   Usage (Rz - Brake)
-                0x15, 0x00,       //   Logical Minimum (0)
-                0x25, 0xFF,       //   Logical Maximum (255)
-                0x75, 0x08,       //   Report Size (8)
-                0x95, 0x03,       //   Report Count (3)
-                0x81, 0x02,       //   Input (Data,Var,Abs)
-                0xC0,             // End Collection
+        test("Logitech G29 (046d:c24f) real USB HID descriptor maps Byte 6 Z->Throttle, Byte 7 Rz->Brake, Byte 8 Y->Clutch with 0% unpressed") { t in
+            // Exact USB HID Report Descriptor from connected Logitech G29 (046d:c24f):
+            // - Bits 0..3: Hat Switch (0x39, 4-bit)
+            // - Bits 4..28: 25 Buttons (0x09:0x01..0x19) + 3-bit constant padding (total 32 bits = Bytes 0..3)
+            // - Bytes 4..5: 16-bit Generic Desktop X (0x30) -> Steering (0..65535)
+            // - Byte 6: 8-bit Generic Desktop Z (0x32) -> Physical Throttle / Gas (255 = 0%, 0 = 100%)
+            // - Byte 7: 8-bit Generic Desktop Rz (0x35) -> Physical Brake (255 = 0%, 0 = 100%)
+            // - Byte 8: 8-bit Generic Desktop Y (0x31) -> Physical Clutch (255 = 0%, 0 = 100%)
+            let realG29Descriptor: [UInt8] = [
+                0x05, 0x01,                   // Usage Page (Generic Desktop)
+                0x09, 0x04,                   // Usage (Joystick)
+                0xA1, 0x01,                   // Collection (Application)
+                0x09, 0x39,                   //   Usage (Hat Switch)
+                0x15, 0x00,                   //   Logical Minimum (0)
+                0x25, 0x07,                   //   Logical Maximum (7)
+                0x35, 0x00,                   //   Physical Minimum (0)
+                0x46, 0x3B, 0x01,             //   Physical Maximum (315)
+                0x65, 0x14,                   //   Unit (Degrees)
+                0x75, 0x04,                   //   Report Size (4)
+                0x95, 0x01,                   //   Report Count (1)
+                0x81, 0x42,                   //   Input (Data,Var,Abs,Null)
+                0x05, 0x09,                   //   Usage Page (Button)
+                0x19, 0x01,                   //   Usage Minimum (1)
+                0x29, 0x19,                   //   Usage Maximum (25)
+                0x65, 0x00,                   //   Unit (None)
+                0x25, 0x01,                   //   Logical Maximum (1)
+                0x45, 0x01,                   //   Physical Maximum (1)
+                0x75, 0x01,                   //   Report Size (1)
+                0x95, 0x19,                   //   Report Count (25)
+                0x81, 0x02,                   //   Input (Data,Var,Abs)
+                0x75, 0x01,                   //   Report Size (1)
+                0x95, 0x03,                   //   Report Count (3)
+                0x81, 0x03,                   //   Input (Cnst,Var,Abs)
+                0x05, 0x01,                   //   Usage Page (Generic Desktop)
+                0x09, 0x30,                   //   Usage (X - Steering)
+                0x27, 0xFF, 0xFF, 0x00, 0x00, //   Logical Maximum (65535)
+                0x47, 0xFF, 0xFF, 0x00, 0x00, //   Physical Maximum (65535)
+                0x75, 0x10,                   //   Report Size (16)
+                0x95, 0x01,                   //   Report Count (1)
+                0x81, 0x02,                   //   Input (Data,Var,Abs)
+                0x09, 0x32,                   //   Usage (Z - Byte 6: Physical Throttle / Gas)
+                0x09, 0x35,                   //   Usage (Rz - Byte 7: Physical Brake)
+                0x09, 0x31,                   //   Usage (Y - Byte 8: Physical Clutch)
+                0x26, 0xFF, 0x00,             //   Logical Maximum (255)
+                0x46, 0xFF, 0x00,             //   Physical Maximum (255)
+                0x75, 0x08,                   //   Report Size (8)
+                0x95, 0x03,                   //   Report Count (3)
+                0x81, 0x02,                   //   Input (Data,Var,Abs)
+                0xC0,                         // End Collection
             ]
 
-            let elements = HIDReportDescriptorParser.parse(bytes: logitechDescriptor)
+            let elements = HIDReportDescriptorParser.parse(bytes: realG29Descriptor)
             let layout = HIDReportDescriptorParser.analyze(elements: elements)
             t.equal(layout.steeringElement?.usage, HIDUsage.gdX)
+            t.equal(layout.steeringElement?.bitOffset, 32)
             t.equal(layout.steeringElement?.logicalMax, 65_535)
-            t.equal(layout.throttleElement?.usage, HIDUsage.gdY)
-            t.equal(layout.throttleElement?.logicalMax, 255)
+            t.equal(layout.throttleElement?.usage, HIDUsage.gdZ)
+            t.equal(layout.throttleElement?.bitOffset, 48) // Byte 6 = Throttle
             t.equal(layout.brakeElement?.usage, HIDUsage.gdRz)
-            t.equal(layout.brakeElement?.logicalMax, 255)
-            t.equal(layout.clutchElement?.usage, HIDUsage.gdSlider)
-            t.equal(layout.clutchElement?.logicalMax, 255)
+            t.equal(layout.brakeElement?.bitOffset, 56)    // Byte 7 = Brake
+            t.equal(layout.clutchElement?.usage, HIDUsage.gdY)
+            t.equal(layout.clutchElement?.bitOffset, 64)   // Byte 8 = Clutch
 
             // Test with both G29 (LogitechClassicDriver) and G920 (InputOnlyWheelDriver)
             let g29 = try t.unwrap(WheelCatalog.model(id: "logitech.g29"))
@@ -321,29 +505,29 @@ let engineAndDriverSuites: [TestSuite] = [
             let g920Driver = HIDDeviceManager.makeDriver(model: g920, transport: g920Transport)
 
             for drv in [g29Driver as WheelDriver, g920Driver] {
-                // 1. All pedals unpressed (raw = 0xFF): must be 0% (0.0), not inverted
-                let unpressed: [UInt8] = [0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x00, 0x00]
+                // 1. All pedals unpressed (Bytes 6, 7, 8 = 0xFF): must be 0% (0.0), not inverted
+                let unpressed: [UInt8] = [0x08, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00]
                 let s0 = try t.unwrap(unpressed.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
                 t.near(s0.throttle, 0.0, tolerance: 0.001, "\(drv.model.name) unpressed throttle")
                 t.near(s0.brake, 0.0, tolerance: 0.001, "\(drv.model.name) unpressed brake")
                 t.near(s0.clutch, 0.0, tolerance: 0.001, "\(drv.model.name) unpressed clutch")
 
-                // 2. Press ONLY Throttle (Axis.Y = byte 2 -> 0x00): throttle = 1.0, brake = 0.0, clutch = 0.0
-                let throttleOnly: [UInt8] = [0x00, 0x80, 0x00, 0xFF, 0xFF, 0x00, 0x00]
+                // 2. Press ONLY Throttle (Byte 6 = 0x00): throttle = 1.0, brake = 0.0, clutch = 0.0
+                let throttleOnly: [UInt8] = [0x08, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00]
                 let sTh = try t.unwrap(throttleOnly.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
                 t.near(sTh.throttle, 1.0, tolerance: 0.001, "\(drv.model.name) full throttle")
                 t.near(sTh.brake, 0.0, tolerance: 0.001, "\(drv.model.name) brake while pressing throttle")
                 t.near(sTh.clutch, 0.0, tolerance: 0.001, "\(drv.model.name) clutch while pressing throttle")
 
-                // 3. Press ONLY Brake (Axis.Rz = byte 4 -> 0x00): brake = 1.0, throttle = 0.0, clutch = 0.0
-                let brakeOnly: [UInt8] = [0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x00]
+                // 3. Press ONLY Brake (Byte 7 = 0x00): brake = 1.0, throttle = 0.0, clutch = 0.0
+                let brakeOnly: [UInt8] = [0x08, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00]
                 let sBr = try t.unwrap(brakeOnly.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
                 t.near(sBr.throttle, 0.0, tolerance: 0.001, "\(drv.model.name) throttle while pressing brake")
                 t.near(sBr.brake, 1.0, tolerance: 0.001, "\(drv.model.name) full brake")
                 t.near(sBr.clutch, 0.0, tolerance: 0.001, "\(drv.model.name) clutch while pressing brake")
 
-                // 4. Press ONLY Clutch (Axis.Slider = byte 3 -> 0x00): clutch = 1.0, throttle = 0.0, brake = 0.0
-                let clutchOnly: [UInt8] = [0x00, 0x80, 0xFF, 0x00, 0xFF, 0x00, 0x00]
+                // 4. Press ONLY Clutch (Byte 8 = 0x00): clutch = 1.0, throttle = 0.0, brake = 0.0
+                let clutchOnly: [UInt8] = [0x08, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]
                 let sCl = try t.unwrap(clutchOnly.withUnsafeBytes { drv.decodeInput(reportID: 0, bytes: $0) })
                 t.near(sCl.throttle, 0.0, tolerance: 0.001, "\(drv.model.name) throttle while pressing clutch")
                 t.near(sCl.brake, 0.0, tolerance: 0.001, "\(drv.model.name) brake while pressing clutch")
@@ -354,16 +538,16 @@ let engineAndDriverSuites: [TestSuite] = [
             var customPedals = PedalSettings(
                 profile: .custom,
                 throttleSource: .axisRz,
-                brakeSource: .axisY,
-                clutchSource: .axisSlider,
+                brakeSource: .axisZ,
+                clutchSource: .axisY,
                 invertThrottle: false,
                 invertBrake: false,
                 invertClutch: true
             )
             customPedals.minDeadzone = 0.05
             g29Driver.setPedalSettings(customPedals)
-            // Byte 4 (Rz) = 0x00 -> now mapped to Throttle (1.0); Byte 3 (Slider) = 0xFF (unpressed 0.0) -> inverted to 1.0
-            let customReport: [UInt8] = [0x00, 0x80, 0xFF, 0xFF, 0x00, 0x00, 0x00]
+            // Byte 7 (Rz) = 0x00 -> now mapped to Throttle (1.0); Byte 8 (Y) = 0xFF (unpressed 0.0) -> inverted to 1.0
+            let customReport: [UInt8] = [0x08, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x00, 0xFF, 0x00, 0x00, 0x00]
             let sCustom = try t.unwrap(customReport.withUnsafeBytes { g29Driver.decodeInput(reportID: 0, bytes: $0) })
             t.near(sCustom.throttle, 1.0, tolerance: 0.001)
             t.near(sCustom.brake, 0.0, tolerance: 0.001)
@@ -385,6 +569,64 @@ let engineAndDriverSuites: [TestSuite] = [
         },
     ]),
     TestSuite("CrossOver.BottleInstaller", [
+        test("enables winebus hidraw for racing wheels without disturbing existing entries") { t in
+            // Wine's macOS IOHID backend tags wheels as hidraw devices and winebus.sys drops
+            // them unless their VID:PID is in EnableHidraw, so the wheel never reaches
+            // DirectInput at all. Verified against CrossOver's own trace:
+            //   warn:hid:bus_main_thread ignoring hidraw device 046d:c24f with usages 0001:0004
+            let g29 = "046D:C24F"
+            t.expect(CrossOverManager.wheelHidrawVIDPIDs.contains(g29), "G29 must be in the hidraw list")
+
+            let bare = """
+                WINE REGISTRY Version 2
+
+                [System\\\\CurrentControlSet\\\\Services\\\\winebus] 1792284364
+                "Description"="Wine HID bus driver"
+                "Start"=dword:00000003
+
+                [System\\\\CurrentControlSet\\\\Services\\\\winehid] 1792284364
+                "Description"="Wine HID Minidriver"
+                """
+            t.expect(!CrossOverManager.hasWinebusHidraw(in: bare, vidPids: [g29]),
+                     "a bottle with no EnableHidraw must report unconfigured")
+
+            let applied = CrossOverManager.applyingWinebusHidraw(to: bare, vidPids: [g29])
+            t.expect(CrossOverManager.hasWinebusHidraw(in: applied, vidPids: [g29]))
+            t.expect(applied.contains("\"EnableHidraw\"=\"046D:C24F\""), "entry must be written verbatim")
+            // The value must land inside the winebus section, not the winehid one.
+            let winebusIdx = try t.unwrap(applied.range(of: "Services\\\\winebus"))
+            let winehidIdx = try t.unwrap(applied.range(of: "Services\\\\winehid"))
+            let entryIdx = try t.unwrap(applied.range(of: "\"EnableHidraw\""))
+            t.expect(entryIdx.lowerBound > winebusIdx.upperBound && entryIdx.upperBound < winehidIdx.lowerBound,
+                     "EnableHidraw must be inside the winebus section")
+            t.expect(applied.contains("\"Description\"=\"Wine HID bus driver\""), "existing values preserved")
+
+            // A pre-existing unrelated entry must be merged, never overwritten.
+            let withOther = CrossOverManager.applyingWinebusHidraw(
+                to: bare.replacingOccurrences(
+                    of: "\"Start\"=dword:00000003",
+                    with: "\"Start\"=dword:00000003\n\"EnableHidraw\"=\"054C:09CC\""
+                ),
+                vidPids: [g29]
+            )
+            t.expect(withOther.contains("054C:09CC"), "pre-existing hidraw entry must survive")
+            t.expect(withOther.contains("046D:C24F"), "new entry must be added")
+            t.equal(withOther.components(separatedBy: "\"EnableHidraw\"").count - 1, 1,
+                    "exactly one EnableHidraw value may remain")
+
+            // Idempotent: applying twice changes nothing.
+            t.equal(CrossOverManager.applyingWinebusHidraw(to: applied, vidPids: [g29]), applied)
+
+            // Removal restores the original content.
+            let removed = CrossOverManager.removingWinebusHidraw(from: applied)
+            t.expect(!CrossOverManager.hasWinebusHidraw(in: removed, vidPids: [g29]))
+            t.expect(removed.contains("\"Description\"=\"Wine HID bus driver\""))
+
+            // A bottle with no winebus section at all still gets one.
+            let fresh = CrossOverManager.applyingWinebusHidraw(to: "WINE REGISTRY Version 2\n", vidPids: [g29])
+            t.expect(CrossOverManager.hasWinebusHidraw(in: fresh, vidPids: [g29]),
+                     "winebus section must be created when absent")
+        },
         test("installs and uninstalls proxy dinput8.dll and user.reg override") { t in
             let fm = FileManager.default
             let tempRoot = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -468,6 +710,21 @@ let engineAndDriverSuites: [TestSuite] = [
         },
     ]),
     TestSuite("Engine.Pipeline", [
+        test("minimum force has no step at zero, so centre crossings cannot rock the wheel") { t in
+            let f = { HapticsEngine.applyMinimumForce($0, minimumForce: 0.06) }
+            t.near(f(0), 0)
+            t.expect(abs(f(0.001)) < 0.01, "tiny request stays tiny: \(f(0.001))")
+            t.near(f(-0.001), -f(0.001))
+            t.near(f(0.5), 0.5 + 0.06 * 0.5, "full boost above the ramp")
+            t.near(f(1), 1)
+        },
+        test("Le Mans Ultimate has its own 900° native preset and the profile uses it") { t in
+            let lmu = FactoryPresets.all.first { $0.name == StarterProfiles.leMansUltimate.defaultPreset }
+            t.equal(lmu?.game, "le-mans-ultimate")
+            t.equal(lmu?.steering.rotationDegrees, 900)
+            t.equal(lmu?.mode, .native)
+            t.equal(lmu?.output.minimumForce, 0)
+        },
         test("coordinates bridge effects, telemetry haptics, limiter, and simulated wheel driver") { t in
             let simDriver = SimulatedWheelDriver()
             var config = FFBEngineConfiguration()
@@ -521,6 +778,43 @@ let engineAndDriverSuites: [TestSuite] = [
             // 4. Emergency stop zeroes output
             engine.emergencyStop()
             t.equal(simDriver.currentState.lastTorque, 0)
+        },
+        test("a game that dies mid-effect releases the wheel; heartbeats keep it alive") { t in
+            func run(heartbeats: Bool) -> Double {
+                let engine = FFBEngine(configuration: FFBEngineConfiguration(), initialDriver: SimulatedWheelDriver())
+                var preset = FactoryPresets.generic
+                preset.mode = .native
+                engine.applyPreset(preset)
+                let start: UInt64 = 5_000_000_000
+                engine.ingestBridgeMessage(
+                    header: .init(type: .hello, sequence: 1, processID: 42, timestampUs: 0),
+                    message: .hello(.init(vendorID: 0x046D, productID: 0xC24F, is64Bit: true, wideAPI: true,
+                                          proxyVersion: 0x010100, exeName: "game.exe", deviceName: "G29")),
+                    nowNs: start)
+                var cf = DIEffectParameters(type: .constantForce)
+                cf.constantMagnitude = 8000
+                engine.ingestBridgeMessage(
+                    header: .init(type: .effectSet, sequence: 2, processID: 42, timestampUs: 1),
+                    message: .effectSet(.init(effectID: 1, flags: [.start], iterations: BridgeProtocol.infinite, params: cf)),
+                    nowNs: start)
+                var out = LimiterOutput()
+                for step in 1...2_500 { // 5 s at 500 Hz, no further effect updates
+                    let now = start + UInt64(step) * 2_000_000
+                    if heartbeats && step % 250 == 0 {
+                        engine.ingestBridgeMessage(
+                            header: .init(type: .heartbeat, sequence: UInt32(step), processID: 42, timestampUs: 0),
+                            message: .heartbeat(effects: 1, playing: 1), nowNs: now)
+                    }
+                    out = engine.stepManual(nowNs: now, dt: 0.002)
+                }
+                return out.command
+            }
+            // MacTorq's own conditioning (centering, friction) legitimately remains; the game's
+            // force must not.
+            let silent = run(heartbeats: false)
+            let alive = run(heartbeats: true)
+            t.expect(abs(alive) > 0.3, "live game lost its force: \(alive)")
+            t.expect(abs(silent) < abs(alive) * 0.1, "stuck force after the game went silent: \(silent) vs \(alive)")
         },
     ]),
 ]

@@ -65,5 +65,27 @@ public enum FactoryPresets {
         return p
     }
 
-    public static var all: [Preset] { [generic, logitechGear, directDrive, telemetryOnly, nativeOnly] }
+    /// Le Mans Ultimate sends its own full steering force through MacTorqDI and has no telemetry
+    /// parser, so this is native-only. 900° matches LMU's default steering wheel range: with the
+    /// F1 360° range LMU spread its 900° over half a turn, so small inputs steered far too much.
+    /// Gain is roughly halved and damping raised because LMU's force plus bridge latency made
+    /// the rim oscillate left-right on straights.
+    public static let leMansUltimateName = "Le Mans Ultimate"
+
+    static var leMansUltimate: Preset {
+        var p = Preset(id: "factory.lmu", name: leMansUltimateName, wheelModelID: "generic",
+                       game: "le-mans-ultimate", isFactory: true, mode: .native)
+        p.notes = "In LMU set Steering wheel range to 900° (keep it equal to Rotation here). "
+            + "Lower LMU's own FFB strength before raising gain here."
+        p.steering.rotationDegrees = 900
+        p.output.masterGain = 0.8
+        p.output.softKnee = 0.8
+        p.native.gain = 0.65
+        p.conditioning.damping = 0.15
+        p.conditioning.friction = 0.03
+        p.haptics.enabled = false
+        return p
+    }
+
+    public static var all: [Preset] { [generic, logitechGear, directDrive, telemetryOnly, nativeOnly, leMansUltimate] }
 }

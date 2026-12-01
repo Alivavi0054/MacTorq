@@ -1,0 +1,14 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "Assetto Corsa — GT3 / Road",
+  "executableName" : "AMS2AVX.exe",
+  "id" : "automobilista-2",
+  "knownIssues" : [
+    "Madness Engine Direct3D 11 title; receives native 500 Hz DirectInput force feedback via MacTorqDI."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "Automobilista 2",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 1066890,
+  "telemetrySource" : "none"
+}

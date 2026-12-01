@@ -11,71 +11,129 @@ public struct DashboardView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                topControlBar
-                ClippingMeterView(snapshot: vm.snapshot, onReset: vm.resetClipping)
+                header
+                statusTiles
 
                 HStack(alignment: .top, spacing: 16) {
                     wheelAndPedalsCard
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     telemetryCard
-                        .frame(maxWidth: .infinity)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
+                .fixedSize(horizontal: false, vertical: true)
 
-                hapticsBreakdownCard
+                ClippingMeterView(snapshot: vm.snapshot, onReset: vm.resetClipping)
+
+                // Per-layer detail is for tuning, not driving, so it starts folded away.
+                DisclosureGroup {
+                    hapticsGrid
+                        .padding(.top, 10)
+                } label: {
+                    Label("Haptic layers (advanced)", systemImage: "slider.horizontal.below.waveform")
+                        .font(.headline)
+                }
+                .card(accent: Theme.accent)
             }
-            .padding(16)
+            .padding(20)
         }
     }
 
-    private var topControlBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(vm.snapshot.activeWheelModel.displayName)
-                    .font(.title3.bold())
-                Text("Preset: \(vm.snapshot.activePreset.name) • Mode: \(vm.snapshot.activePreset.mode.title) • \(Int(vm.snapshot.updateRateHz)) Hz")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+    // MARK: - Header & status
 
-            Picker("Sim", selection: Binding(
-                get: { vm.selectedGame },
-                set: { vm.selectTelemetryGame($0) }
-            )) {
-                ForEach(TelemetryGame.allCases) { game in
-                    Text(game.displayName).tag(game)
-                }
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 280)
-
-            statusPill(
-                title: "\(vm.selectedGame.displayName) (\(vm.selectedGame.transportSummary))",
-                active: vm.snapshot.telemetryFresh,
-                activeText: "LIVE",
-                idleText: "WAITING"
-            )
-            statusPill(
-                title: "Bridge (:\(vm.engine.configuration.bridgePort))",
-                active: vm.snapshot.bridgeStatus.connected,
-                activeText: "CONNECTED",
-                idleText: "IDLE"
-            )
-
-            Button(vm.snapshot.demoModeActive ? "Stop Demo Lap" : "Start Demo Lap") {
+    private var header: some View {
+        PageHeader(
+            title: "Dashboard",
+            subtitle: "\(vm.snapshot.activeWheelModel.displayName) · \(vm.snapshot.activePreset.name)",
+            symbol: "gauge.with.dots.needle.67percent"
+        ) {
+            Button {
                 vm.toggleDemoMode()
+            } label: {
+                Label(vm.snapshot.demoModeActive ? "Stop Demo" : "Demo Lap",
+                      systemImage: vm.snapshot.demoModeActive ? "stop.fill" : "play.fill")
             }
             .buttonStyle(.borderedProminent)
-            .tint(vm.snapshot.demoModeActive ? .orange : .blue)
+            .tint(vm.snapshot.demoModeActive ? .orange : Theme.accent)
+            .help("Drive a simulated lap to feel the force feedback without a game (⌘D)")
 
-            Button("Zero Torque") {
+            Button(role: .destructive) {
                 vm.emergencyStop()
+            } label: {
+                Label("Zero Torque", systemImage: "hand.raised.fill")
             }
             .buttonStyle(.bordered)
-            .tint(.red)
+            .tint(Theme.danger)
+            .help("Immediately release all force on the wheel (⌘.)")
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .controlSize(.large)
+    }
+
+    /// Three equal tiles answering "is everything connected?" at a glance.
+    private var statusTiles: some View {
+        HStack(spacing: 12) {
+            statusTile(
+                icon: "flag.checkered",
+                title: "Game",
+                value: vm.selectedGame.displayName,
+                active: true,
+                tint: Theme.accent
+            ) {
+                Menu {
+                    ForEach(TelemetryGame.allCases) { game in
+                        Button(game.displayName) { vm.selectTelemetryGame(game) }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Choose which game's telemetry to listen for")
+            }
+            statusTile(
+                icon: "antenna.radiowaves.left.and.right",
+                title: "Telemetry",
+                value: vm.snapshot.telemetryFresh ? "Live" : "Waiting for game",
+                active: vm.snapshot.telemetryFresh,
+                tint: Theme.live
+            ) { EmptyView() }
+            statusTile(
+                icon: "bolt.horizontal.circle",
+                title: "Force feedback",
+                value: vm.snapshot.bridgeStatus.connected ? "Game connected" : "Idle",
+                active: vm.snapshot.bridgeStatus.connected,
+                tint: Theme.live
+            ) { EmptyView() }
+        }
+    }
+
+    private func statusTile<Accessory: View>(
+        icon: String,
+        title: String,
+        value: String,
+        active: Bool,
+        tint: Color,
+        @ViewBuilder accessory: () -> Accessory
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(active ? tint : Color.secondary)
+                .frame(width: 32, height: 32)
+                .background(Circle().fill((active ? tint : Color.secondary).opacity(0.14)))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .font(.system(.body, design: .rounded).weight(.semibold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            accessory()
+        }
+        .frame(maxWidth: .infinity)
+        .card(accent: active ? tint : Theme.accent)
     }
 
     private var wheelAndPedalsCard: some View {
@@ -84,7 +142,7 @@ public struct DashboardView: View {
                 Label("Wheel & Pedals", systemImage: "steeringwheel")
                     .font(.headline)
                 Spacer()
-                Menu("Select Device") {
+                Menu {
                     Button("Simulated Physics Wheel") {
                         vm.selectSimulatedWheel()
                     }
@@ -98,19 +156,32 @@ public struct DashboardView: View {
                     Button("Rescan USB HID Devices") {
                         vm.rescanDevices()
                     }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
-                .controlSize(.small)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Choose wheel")
             }
 
             HStack(spacing: 24) {
                 // Steering wheel dial
                 ZStack {
                     Circle()
-                        .stroke(Color.secondary.opacity(0.25), lineWidth: 10)
+                        .stroke(Theme.well, lineWidth: 10)
                         .frame(width: 110, height: 110)
+                    // Rim hue tracks output torque: cyan when light, amber then red
+                    // as the wheel approaches its clipping limit.
                     Circle()
                         .trim(from: 0, to: 0.75)
-                        .stroke(Color.cyan, style: StrokeStyle(lineWidth: 10, lineCap: .round))
+                        .stroke(
+                            AngularGradient(
+                                colors: [Theme.steering, Theme.load(abs(vm.snapshot.outputTorque))],
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: 10, lineCap: .round)
+                        )
                         .frame(width: 110, height: 110)
                         .rotationEffect(.degrees(135 + vm.snapshot.wheelState.angleDegrees))
                     VStack(spacing: 2) {
@@ -130,28 +201,22 @@ public struct DashboardView: View {
                     let brakeVal = useHardwarePedals
                         ? vm.snapshot.wheelState.brake
                         : max(vm.snapshot.wheelState.brake, Double(vm.snapshot.telemetry.carTelemetry.brake))
-                    pedalBar("Throttle", value: throttleVal, color: .green)
-                    pedalBar("Brake", value: brakeVal, color: .red)
-                    pedalBar("Clutch", value: vm.snapshot.wheelState.clutch, color: .yellow)
-                    Text("Velocity: \(String(format: "%+.0f", vm.snapshot.wheelState.velocityDegPerSec)) °/s • Pedals: \(vm.snapshot.activePreset.pedals.profile.title)")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    pedalBar("Throttle", value: throttleVal, color: Theme.throttle)
+                    pedalBar("Brake", value: brakeVal, color: Theme.brake)
+                    pedalBar("Clutch", value: vm.snapshot.wheelState.clutch, color: Theme.clutch)
                 }
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .card(accent: Theme.accent)
     }
 
     private var telemetryCard: some View {
         let ct = vm.snapshot.telemetry.carTelemetry
         let m = vm.snapshot.telemetry.motion
-        let mx = vm.snapshot.telemetry.motionEx
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("\(vm.selectedGame.displayName) Live Telemetry", systemImage: "speedometer")
+                Label("Live Telemetry", systemImage: "speedometer")
                     .font(.headline)
                 Spacer()
                 // 5-LED Rev Bar
@@ -170,6 +235,7 @@ public struct DashboardView: View {
                 VStack(alignment: .leading) {
                     Text("\(ct.speedKph)")
                         .font(.system(size: 34, weight: .bold, design: .monospaced))
+                        .foregroundStyle(vm.snapshot.telemetryFresh ? Theme.live : Color.secondary)
                     Text("KM/H")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -177,7 +243,7 @@ public struct DashboardView: View {
                 VStack(alignment: .leading) {
                     Text(gearText(ct.gear))
                         .font(.system(size: 34, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.cyan)
+                        .foregroundStyle(Theme.steering)
                     Text("GEAR")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -187,25 +253,23 @@ public struct DashboardView: View {
                         .font(.system(size: 24, weight: .semibold, design: .monospaced))
                     Text("RPM \(ct.drs != 0 ? "• DRS" : "")")
                         .font(.caption2)
-                        .foregroundStyle(ct.drs != 0 ? .green : .secondary)
+                        .foregroundStyle(ct.drs != 0 ? Theme.live : Color.secondary)
                 }
             }
 
             Divider()
 
             HStack(spacing: 16) {
-                Text(String(format: "Lat G: %+.2fG", m.gForceLateral))
-                Text(String(format: "Long G: %+.2fG", m.gForceLongitudinal))
-                Text(String(format: "Front Axle: %+.0f N", mx.wheelLatForce[F1Wheel.frontLeft] + mx.wheelLatForce[F1Wheel.frontRight]))
+                Text(String(format: "Lateral %+.1f G", m.gForceLateral))
+                Text(String(format: "Braking/accel %+.1f G", m.gForceLongitudinal))
             }
             .font(.system(.caption, design: .monospaced))
             .foregroundStyle(.secondary)
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .card(accent: Theme.accent)
     }
 
-    private var hapticsBreakdownCard: some View {
+    private var hapticsGrid: some View {
         let h = vm.snapshot.haptics
         let items: [(String, Double)] = [
             ("DirectInput Bridge", vm.snapshot.nativeForce),
@@ -223,30 +287,39 @@ public struct DashboardView: View {
         ]
 
         return VStack(alignment: .leading, spacing: 10) {
-            Label("Real-Time Force & 9-Layer Haptics Breakdown", systemImage: "slider.horizontal.below.waveform")
-                .font(.headline)
-
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                ForEach(items, id: \.0) { item in
+                ForEach(Array(items.enumerated()), id: \.element.0) { index, item in
+                    // Each layer keeps its own hue so an active contribution is
+                    // identifiable at a glance; inactive layers stay muted.
+                    let layerColor = Theme.hapticLayer(index)
+                    let magnitude = min(1.0, abs(item.1))
+                    let isActive = magnitude > 0.01
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(item.0)
                                 .font(.caption)
+                                .foregroundStyle(isActive ? .primary : .secondary)
                             Spacer()
                             Text(String(format: "%+.2f", item.1))
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .font(.system(.caption2, design: .monospaced).bold())
+                                .foregroundStyle(isActive ? layerColor : Color.secondary)
                         }
-                        ProgressView(value: min(1.0, abs(item.1)))
-                            .tint(abs(item.1) > 0.01 ? .cyan : .secondary)
+                        ProgressView(value: magnitude)
+                            .tint(isActive ? layerColor : Color.secondary.opacity(0.4))
                     }
                     .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(isActive ? layerColor.opacity(0.12) : Theme.well)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(isActive ? layerColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                    )
+                    .animation(.easeOut(duration: 0.15), value: isActive)
                 }
             }
         }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
     }
 
     private func pedalBar(_ label: String, value: Double, color: Color) -> some View {
@@ -260,19 +333,6 @@ public struct DashboardView: View {
                 .font(.system(.caption2, design: .monospaced))
                 .frame(width: 36, alignment: .trailing)
         }
-    }
-
-    private func statusPill(title: String, active: Bool, activeText: String, idleText: String) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(active ? Color.green : Color.secondary)
-                .frame(width: 8, height: 8)
-            Text("\(title): \(active ? activeText : idleText)")
-                .font(.caption.bold())
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12)))
     }
 
     private func gearText(_ gear: Int8) -> String {

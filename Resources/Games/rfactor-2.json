@@ -1,0 +1,15 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "Assetto Corsa — GT3 / Road",
+  "executableName" : "rFactor2.exe",
+  "id" : "rfactor-2",
+  "knownIssues" : [
+    "Receives native 500 Hz DirectInput force feedback through the MacTorqDI proxy.",
+    "Telemetry-driven haptics require a compatible rFactor 2 shared-memory parser plugin."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "rFactor 2",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 365960,
+  "telemetrySource" : "none"
+}
