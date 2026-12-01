@@ -34,6 +34,16 @@ enum CLI {
             return cmdSimulateBridge(rest)
         case "status":
             return cmdStatus(rest)
+        case "setup":
+            return cmdSetup(rest)
+        case "doctor":
+            return cmdDoctor(rest)
+        case "games":
+            return cmdGames(rest)
+        case "steam":
+            return cmdSteam(rest)
+        case "launch":
+            return cmdLaunch(rest)
         default:
             fputs("Unknown subcommand '\(sub)'. Run 'mactorqctl --help' for usage.\n", stderr)
             return 1
@@ -48,6 +58,17 @@ enum CLI {
           mactorqctl <subcommand> [options]
 
         SUBCOMMANDS:
+          setup [--skip-deps] [--runtime <id>] Full automated runtime & bottle provisioning
+          doctor                              Inspect system dependencies, proxy, and anti-cheat status
+          games [list]                        List discovered games and installation/support status
+          launch <game> [--renderer <choice>] Trigger automated game setup and launch pipeline
+          steam status                        Steam account, SteamCMD and background-service state
+          steam login <account>               Sign in to Steam (password + Steam Guard prompts)
+          steam logout                        Sign out and delete the saved Steam sign-in
+          steam library [--refresh]           List your Steam games (installed first)
+          steam install <appid|game>          Download a game's Windows build — no Steam window
+          steam play <appid|game>             Launch a library game
+          steam connect                       Sign the hidden Steam client in once (Steam DRM games)
           status                              Summary of wheels, presets, and CrossOver bottles
           devices [--catalog]                 Scan connected USB HID wheels (or list supported catalog)
           presets [list|show|duplicate|delete|import|export]
@@ -97,6 +118,172 @@ enum CLI {
             print("  • \(w.model.displayName) [\(w.info.vidPid)] — \(w.model.maxTorqueNm) Nm, \(Int(w.model.maxRotationDegrees))° — \(status)")
         }
         return 0
+    }
+
+    // MARK: - steam
+
+    static func cmdSteam(_ args: [String]) -> Int32 {
+        let manager = RuntimeManager()
+        let steamCMD = manager.steamCMD
+        let action = args.first ?? "status"
+        let rest = Array(args.dropFirst())
+
+        func ownedGames(refresh: Bool) throws -> [SteamAppInfo]? {
+            guard let account = steamCMD.savedAccount else { return nil }
+            if !refresh, let cached = manager.libraryCache.load(account: account.username) {
+                return cached.games
+            }
+            let games = try steamCMD.fetchOwnedGames(account: account) { print("  \($0)") }
+            manager.libraryCache.save(games, account: account.username)
+            return games
+        }
+
+        func findEntry(_ query: String) -> LibraryEntry? {
+            let owned = (try? ownedGames(refresh: false)) ?? nil
+            let library = manager.buildLibrary(owned: owned)
+            if let id = Int(query) { return library.first { $0.appID == id } }
+            return library.first { $0.name.caseInsensitiveCompare(query) == .orderedSame }
+                ?? library.first { $0.name.localizedCaseInsensitiveContains(query) }
+        }
+
+        switch action {
+        case "status":
+            print("SteamCMD          : \(steamCMD.isInstalled ? "installed (\(steamCMD.rootDirectory.path))" : "not installed — run `mactorqctl setup`")")
+            if let account = steamCMD.savedAccount {
+                let cached = manager.libraryCache.load(account: account.username)
+                print("Steam account     : \(account.username)\(account.steamID64.map { " (\($0))" } ?? "")")
+                print("Library           : \(cached.map { "\($0.games.count) games, synced \($0.updatedAt)" } ?? "not synced yet")")
+            } else {
+                print("Steam account     : not signed in — run `mactorqctl steam login <account>`")
+            }
+            if let prefix = manager.steamPrefix() {
+                print("Windows env       : \(prefix.name) (\(prefix.bundleURL.path))")
+                print("Background service: \(manager.steamLoginState().isSignedIn ? "connected" : "not connected (only needed for Steam DRM games)")")
+                print("Installed games   : \(manager.installedSteamApps().filter(\.isFullyInstalled).count)")
+            } else {
+                print("Windows env       : not set up — run `mactorqctl setup`")
+            }
+            return 0
+
+        case "login":
+            guard let username = rest.first else {
+                fputs("Usage: mactorqctl steam login <account>\n", stderr)
+                return 1
+            }
+            guard let raw = getpass("Steam password for \(username): ") else { return 1 }
+            let password = String(cString: raw)
+            let done = DispatchSemaphore(value: 0)
+            let outcome = Locked<Int32>(1)
+            let session = Locked<SteamSignIn?>(nil)
+            let signIn = SteamSignIn(steamCMD: steamCMD, username: username, password: password) { event in
+                switch event {
+                case .status(let text):
+                    print(text)
+                case .needsGuardCode(let kind):
+                    print(kind == .email ? "Steam Guard code (from your email): " : "Steam Guard code (Steam Mobile app): ", terminator: "")
+                    fflush(stdout)
+                    session.value?.submitCode(readLine() ?? "")
+                case .awaitingMobileConfirmation:
+                    print("Approve the sign-in in the Steam Mobile app…")
+                case .succeeded(let account):
+                    print("Signed in as \(account.username).")
+                    outcome.set(0)
+                    done.signal()
+                case .failed(let message):
+                    fputs("\(message)\n", stderr)
+                    done.signal()
+                }
+            }
+            session.set(signIn)
+            signIn.start()
+            done.wait()
+            return outcome.value
+
+        case "logout":
+            steamCMD.signOut()
+            manager.libraryCache.clear()
+            print("Signed out. MacTorq's saved Steam sign-in was deleted.")
+            return 0
+
+        case "library":
+            do {
+                guard let owned = try ownedGames(refresh: rest.contains("--refresh")) else {
+                    fputs("Not signed in. Run `mactorqctl steam login <account>` first.\n", stderr)
+                    return 1
+                }
+                let library = manager.buildLibrary(owned: owned)
+                    .sorted { ($0.isInstalled ? 0 : 1, $0.name) < ($1.isInstalled ? 0 : 1, $1.name) }
+                print("\(library.filter(\.isOwned).count) games · \(library.filter(\.isInstalled).count) installed")
+                for entry in library {
+                    let state = entry.isInstalled ? "installed" : (entry.isOwned ? "available" : "not owned")
+                    let tag = entry.isRacing ? " [FFB]" : ""
+                    print("  \(pad(String(entry.appID), 9)) \(pad(state, 10)) \(entry.name)\(tag)")
+                }
+                return 0
+            } catch {
+                fputs("Could not load your library: \(error.localizedDescription)\n", stderr)
+                return 1
+            }
+
+        case "install":
+            let query = rest.joined(separator: " ")
+            guard !query.isEmpty, let account = steamCMD.savedAccount else {
+                fputs(steamCMD.savedAccount == nil
+                      ? "Not signed in. Run `mactorqctl steam login <account>` first.\n"
+                      : "Usage: mactorqctl steam install <appid|game>\n", stderr)
+                return 1
+            }
+            let entry = findEntry(query)
+            guard let appID = entry?.appID ?? Int(query), appID > 0 else {
+                fputs("No Steam game matches '\(query)'.\n", stderr)
+                return 1
+            }
+            let name = entry?.name ?? "App \(appID)"
+            print("Installing \(name) (\(appID))…")
+            do {
+                try manager.installSteamGame(
+                    appID: appID, name: name, account: account, cancellation: SteamCMDCancellation(),
+                    progress: { update in
+                        print(String(format: "\r  %@ %5.1f%%", update.phase, update.fraction * 100), terminator: "")
+                        fflush(stdout)
+                    },
+                    status: { print("  \($0)") })
+                print("\n\(name) installed.")
+                return 0
+            } catch {
+                fputs("\nInstall failed: \(error.localizedDescription)\n", stderr)
+                return 1
+            }
+
+        case "play":
+            let query = rest.joined(separator: " ")
+            guard !query.isEmpty, let entry = findEntry(query) else {
+                fputs("No installed game matches '\(query)'.\n", stderr)
+                return 1
+            }
+            do {
+                let result = try manager.launchLibraryEntry(entry, mode: .automatic)
+                print(result.message)
+                return 0
+            } catch {
+                fputs("Launch failed: \(error.localizedDescription)\n", stderr)
+                return 1
+            }
+
+        case "connect", "open":
+            do {
+                try manager.openSteamForSignIn()
+                print("Steam's sign-in window is open. Sign in once and close it; MacTorq keeps Steam hidden afterwards.")
+                return 0
+            } catch {
+                fputs("Could not open Steam: \(error.localizedDescription)\n", stderr)
+                return 1
+            }
+
+        default:
+            fputs("Unknown steam action '\(action)'. Use status, login, logout, library, install, play or connect.\n", stderr)
+            return 1
+        }
     }
 
     // MARK: - presets
@@ -448,6 +635,147 @@ enum CLI {
         return 0
     }
 
+    // MARK: - setup
+
+    static func cmdSetup(_ args: [String]) -> Int32 {
+        var installDeps = true
+        var runtimeID: String?
+
+        var i = 0
+        while i < args.count {
+            switch args[i] {
+            case "--skip-deps", "--skip-dependencies":
+                installDeps = false
+            case "--runtime" where i + 1 < args.count:
+                i += 1; runtimeID = args[i]
+            default:
+                break
+            }
+            i += 1
+        }
+
+        let mgr = RuntimeManager()
+        if let runtimeID {
+            mgr.setPreferredRuntime(id: runtimeID)
+        }
+
+        print("=== MacTorq Unattended Automated Setup ===")
+        print("Runtime target: \(mgr.activeRuntime.displayName)")
+        print("Starting pipeline in background...\n")
+
+        do {
+            let summary = try mgr.runUnattendedSetup(
+                installMissingHostDependencies: installDeps,
+                progress: { msg in
+                    print("  ➜ \(msg)")
+                }
+            )
+            print("\nSetup Completed Successfully:")
+            print("  • Runtime : \(summary.runtimeName)")
+            print("  • Prefix  : \(summary.steamPrefix.name) (\(summary.steamPrefix.prefixURL.path))")
+            print("  • Configured Games (\(summary.configuredGames.count)): \(summary.configuredGames.joined(separator: ", "))")
+            for (game, renderer) in summary.optimalRenderers {
+                print("    - \(game): \(renderer.rawValue)")
+            }
+            return 0
+        } catch {
+            fputs("\nSetup Failed: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
+    // MARK: - doctor
+
+    static func cmdDoctor(_ args: [String]) -> Int32 {
+        let mgr = RuntimeManager()
+        let devMgr = HIDDeviceManager()
+        let wheels = devMgr.scanConnectedDevices()
+
+        let report = SystemDoctor.inspect(runtimeManager: mgr, connectedWheels: wheels)
+        print(report.formattedText())
+        return report.hasCriticalFailures ? 1 : 0
+    }
+
+    // MARK: - games
+
+    static func cmdGames(_ args: [String]) -> Int32 {
+        let action = args.first ?? "list"
+        guard action == "list" else {
+            fputs("Usage: mactorqctl games [list]\n", stderr)
+            return 1
+        }
+
+        let mgr = RuntimeManager()
+        let games = mgr.scanLibrary()
+
+        print("MacTorq Game Library (\(games.count) games):")
+        for g in games {
+            let appIDStr = g.profile.steamAppId > 0 ? "AppID: \(g.profile.steamAppId)" : "Native/Custom"
+            let statusBadge = "[\(g.status.rawValue)]"
+            let renderer = g.activeRenderer.rawValue
+            let telemetry = g.profile.telemetrySource.displayName
+            let path = g.executableURL?.path ?? "—"
+            print("  \(pad(g.profile.name, 28)) \(pad(statusBadge, 16)) \(pad(appIDStr, 16)) renderer=\(pad(renderer, 9)) [\(telemetry)]")
+            if g.status != .notInstalled {
+                print("    Location: \(path)")
+            }
+            if !g.statusDetail.isEmpty && (g.status == .notSupported || g.status == .needsSetup) {
+                print("    Note: \(g.statusDetail)")
+            }
+        }
+        return 0
+    }
+
+    // MARK: - launch
+
+    static func cmdLaunch(_ args: [String]) -> Int32 {
+        guard let query = args.first, !query.hasPrefix("-") else {
+            fputs("Usage: mactorqctl launch <game-name-or-id> [--renderer <choice>]\n", stderr)
+            return 1
+        }
+
+        var rendererOverride: RendererChoice?
+        var i = 1
+        while i < args.count {
+            if args[i] == "--renderer" && i + 1 < args.count {
+                i += 1
+                rendererOverride = RendererChoice(rawValue: args[i].lowercased())
+            }
+            i += 1
+        }
+
+        let mgr = RuntimeManager()
+        guard let profile = mgr.profileStore.profile(matching: query) else {
+            fputs("No game profile found matching '\(query)'. Run 'mactorqctl games list' to see available titles.\n", stderr)
+            return 1
+        }
+
+        if let rendererOverride {
+            mgr.profileStore.updateSettings(for: profile.id, preferredRenderer: rendererOverride)
+        }
+
+        print("Launching \(profile.name)...")
+        do {
+            let result = try mgr.launchGame(profile: profile)
+            print("Status   : \(result.status.rawValue)")
+            print("Renderer : \(result.selectedRenderer.displayName)")
+            print("Message  : \(result.message)")
+            for log in result.capturedLogs {
+                print("  | \(log)")
+            }
+            return 0
+        } catch let RuntimeError.antiCheatNotSupported(gameName, logs) {
+            fputs("\nLaunch Blocked by Anti-Cheat Policy: \(gameName) is Not supported on macOS/Wine.\n", stderr)
+            for log in logs {
+                fputs("  | \(log)\n", stderr)
+            }
+            return 1
+        } catch {
+            fputs("\nLaunch Failed: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+    }
+
     // MARK: - status
 
     static func cmdStatus(_ args: [String]) -> Int32 {
@@ -469,7 +797,11 @@ enum CLI {
         print("MacTorqDI x86 DLL    : \(x86 != nil ? "Ready (\(x86!.path))" : "Missing")")
         print("CrossOver Bottles    : \(bottles.count)")
         for b in bottles {
-            print("  • \(b.name): proxy=\(b.proxyInstalled ? "installed" : "no"), override=\(b.dllOverrideConfigured ? "yes" : "no")")
+            print("""
+                  • \(b.name): proxy=\(b.proxyInstalled ? "installed" : "no"), \
+                override=\(b.dllOverrideConfigured ? "yes" : "no"), \
+                winebus-hidraw=\(b.wheelHidrawConfigured ? "on" : "OFF")
+                """)
         }
         return 0
     }

@@ -1,0 +1,14 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "Assetto Corsa — GT3 / Road",
+  "executableName" : "AC2-Win64-Shipping.exe",
+  "id" : "assetto-corsa-competizione",
+  "knownIssues" : [
+    "Unreal Engine 4 Direct3D 11 title; runs with highest frame pacing under D3DMetal (DXMT fallback supported)."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "Assetto Corsa Competizione",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 805550,
+  "telemetrySource" : "ac"
+}

@@ -15,7 +15,9 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <unknwn.h>
+#include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +25,7 @@
 
 #include "mactorq_bridge.h"
 
-#define MTQ_PROXY_VERSION ((1u << 16) | (0u << 8) | 0u)
+#define MTQ_PROXY_VERSION ((1u << 16) | (1u << 8) | 0u)
 #define MTQ_SIGNATURE_STR "MacTorqDI/1.0 MACTORQ_BRIDGE_PORT"
 
 /* --------------------------------------------------------------------------
@@ -58,9 +60,27 @@
 #define DI8DEVTYPE_DRIVING              0x16
 #define DI8DEVTYPE_JOYSTICK             0x15
 #define DI8DEVTYPE_GAMEPAD              0x14
+#define DI8DEVTYPE_SUPPLEMENTAL         0x17
+#define DI8DEVTYPE_KEYBOARD             0x03
+#define DI8DEVTYPE_MOUSE                0x02
+
+/* DI8DEVTYPEDRIVING_* subtypes (high byte of dwDevType) */
+#define DI8DEVTYPEDRIVING_LIMITED       1
+#define DI8DEVTYPEDRIVING_COMBINEDPEDALS 2
+#define DI8DEVTYPEDRIVING_DUALPEDALS    3
+#define DI8DEVTYPEDRIVING_THREEPEDALS   4
+
+#define DIDEVTYPE_HID                   0x00010000
 
 #define DIEDFL_ATTACHEDONLY             0x00000001
 #define DIEDFL_FORCEFEEDBACK            0x00000100
+
+/* Cooperative level flags (dinput.h) */
+#define DISCL_EXCLUSIVE                 0x00000001
+#define DISCL_NONEXCLUSIVE              0x00000002
+#define DISCL_FOREGROUND                0x00000004
+#define DISCL_BACKGROUND                0x00000008
+#define DISCL_NOWINKEY                  0x00000010
 
 #define DIDC_ATTACHED                   0x00000001
 #define DIDC_POLLEDDEVICE               0x00000002
@@ -172,6 +192,68 @@ static const GUID MTQ_GUID_CustomForce =
 
 static const GUID MTQ_GUID_XAxis =
     {0xA36D02E0, 0xC9F3, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+
+/* COM class IDs served by dinput8.dll. F1_25.exe reaches DirectInput through
+ * CoCreateInstance(CLSID_DirectInput8, ...) -> DllGetClassObject -> IClassFactory,
+ * which never passes through DirectInput8Create, so both paths must be wrapped. */
+static const GUID MTQ_CLSID_DirectInput8 =
+    {0x25E609E4, 0xB259, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+static const GUID MTQ_CLSID_DirectInputDevice8 =
+    {0x25E609E5, 0xB259, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+static const GUID MTQ_IID_IClassFactory =
+    {0x00000001, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+
+/* Known force-feedback wheel vendors. Wine's winebus.sys usually reports these as
+ * DI8DEVTYPE_JOYSTICK / DI8DEVTYPE_GAMEPAD with no DIDC_FORCEFEEDBACK, which makes
+ * F1 25 grey out its wheel presets, so the proxy re-types them as DI8DEVTYPE_DRIVING. */
+#define MTQ_VID_LOGITECH     0x046Du
+#define MTQ_PID_LOGITECH_G29 0xC24Fu
+
+static const uint16_t g_wheel_vendor_ids[] = {
+    MTQ_VID_LOGITECH, /* Logitech        */
+    0x044F,           /* Thrustmaster    */
+    0x0EB7,           /* Fanatec         */
+    0x16D0,           /* Simucube / MCS  */
+    0x346E,           /* Moza Racing     */
+    0x0483,           /* Simagic / STM   */
+    0x1FC9,           /* Asetek / NXP    */
+    0x3416,           /* Cammus          */
+};
+
+static BOOL mtq_is_wheel_vendor(uint16_t vid) {
+    for (size_t i = 0; i < sizeof(g_wheel_vendor_ids) / sizeof(g_wheel_vendor_ids[0]); ++i) {
+        if (g_wheel_vendor_ids[i] == vid) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Case-insensitive substring match over an ASCII product name. */
+static BOOL mtq_name_has(const char *haystack, const char *needle) {
+    if (!haystack || !needle) return FALSE;
+    size_t nl = strlen(needle);
+    if (nl == 0) return FALSE;
+    for (const char *p = haystack; *p; ++p) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               (char)tolower((unsigned char)p[i]) == (char)tolower((unsigned char)needle[i])) {
+            ++i;
+        }
+        if (i == nl) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL mtq_name_looks_like_wheel(const char *name) {
+    static const char * const keys[] = {
+        "wheel", "g29", "g920", "g923", "g27", "g25", "driving force", "racing",
+        "t300", "t150", "t248", "t500", "tmx", "csl", "clubsport", "podium",
+        "fanatec", "moza", "simucube", "simagic", "thrustmaster", "logitech",
+    };
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+        if (mtq_name_has(name, keys[i])) return TRUE;
+    }
+    return FALSE;
+}
 
 typedef struct MTQ_DIDEVCAPS {
     DWORD dwSize;
@@ -371,6 +453,96 @@ static uint64_t mtq_now_us(void) {
     return (uint64_t)GetTickCount() * 1000ULL;
 }
 
+/* --------------------------------------------------------------------------
+ * Diagnostic trace log (C:\mactorq_di.log)
+ *
+ * Every DirectInput entry point the game can reach is traced here with its
+ * HRESULT, so a bottle that still fails can be diagnosed from the host without
+ * attaching a debugger to the Wine process. If the log file does not exist
+ * after launching the game, dinput8.dll was never loaded at all.
+ *
+ * Override the path with MACTORQ_DI_LOG=<path>, or disable with MACTORQ_DI_LOG=0.
+ * Per-frame effect traffic is rate-limited (see mtq_log_effect_throttled).
+ * -------------------------------------------------------------------------- */
+
+#define MTQ_LOG_ENV      "MACTORQ_DI_LOG"
+#define MTQ_LOG_DEFAULT  "C:\\mactorq_di.log"
+
+static HANDLE g_log_handle  = INVALID_HANDLE_VALUE;
+static BOOL   g_log_tried   = FALSE;
+static BOOL   g_log_enabled = TRUE;
+static LONG   g_log_effect_calls = 0;
+
+static void mtq_log_open_once(void) {
+    if (g_log_tried) return;
+    g_log_tried = TRUE;
+
+    char path[MAX_PATH];
+    DWORD len = GetEnvironmentVariableA(MTQ_LOG_ENV, path, sizeof(path));
+    if (len == 0 || len >= sizeof(path)) {
+        strcpy(path, MTQ_LOG_DEFAULT);
+    } else if (strcmp(path, "0") == 0 || _stricmp(path, "off") == 0) {
+        g_log_enabled = FALSE;
+        return;
+    }
+
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        g_log_enabled = FALSE;
+        return;
+    }
+    g_log_handle = h;
+}
+
+/* Appends one line. No shared buffer and an append-mode handle, so this needs no
+ * lock and is safe to call from any DirectInput thread. */
+static void mtq_log(const char *fmt, ...) {
+    if (!g_log_enabled) return;
+    mtq_log_open_once();
+    if (g_log_handle == INVALID_HANDLE_VALUE) return;
+
+    char line[1024];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int n = snprintf(line, sizeof(line), "%02u:%02u:%02u.%03u [pid %lu tid %lu] ",
+                     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds,
+                     (unsigned long)GetCurrentProcessId(), (unsigned long)GetCurrentThreadId());
+    if (n < 0 || (size_t)n >= sizeof(line)) return;
+
+    va_list ap;
+    va_start(ap, fmt);
+    int m = vsnprintf(line + n, sizeof(line) - (size_t)n - 2, fmt, ap);
+    va_end(ap);
+    if (m < 0) return;
+    size_t total = (size_t)n + (size_t)m;
+    if (total > sizeof(line) - 2) total = sizeof(line) - 2;
+    line[total++] = '\r';
+    line[total++] = '\n';
+
+    DWORD written = 0;
+    WriteFile(g_log_handle, line, (DWORD)total, &written, NULL);
+}
+
+/* Effect SetParameters/Start arrive at frame rate; log the first 20 then every 500th. */
+static BOOL mtq_log_effect_throttled(void) {
+    LONG n = InterlockedIncrement(&g_log_effect_calls);
+    return n <= 20 || (n % 500) == 0;
+}
+
+static void mtq_log_guid(const char *label, const GUID *g) {
+    if (!g_log_enabled) return;
+    if (!g) {
+        mtq_log("%s = (null)", label);
+        return;
+    }
+    mtq_log("%s = {%08lX-%04X-%04X-%02X%02X%02X%02X%02X%02X%02X%02X}", label,
+            (unsigned long)g->Data1, g->Data2, g->Data3,
+            g->Data4[0], g->Data4[1], g->Data4[2], g->Data4[3],
+            g->Data4[4], g->Data4[5], g->Data4[6], g->Data4[7]);
+}
+
 static void mtq_ensure_socket_locked(void) {
     if (g_udp_socket != INVALID_SOCKET) {
         return;
@@ -435,36 +607,65 @@ static void mtq_send_u32(uint16_t type, uint32_t value) {
     mtq_send_packet(type, &p, sizeof(p));
 }
 
+/* Loads a candidate dinput8 and rejects it if it is another copy of MacTorqDI.
+ *
+ * Comparing against g_self_module is not enough: system32\dinput8.dll and the
+ * game-directory dinput8.dll are *different* paths, so loading one from the other
+ * yields a distinct HMODULE and would chain two proxies together (every call then
+ * recurses through a second MacTorqDI instead of reaching Wine's builtin). The
+ * exported MacTorqDIVersion marker is what actually identifies our own build. */
+static HMODULE mtq_try_load_candidate(const char *path) {
+    HMODULE candidate = LoadLibraryA(path);
+    if (!candidate) {
+        mtq_log("mtq_load_real_dinput8: LoadLibrary(\"%s\") failed, GetLastError=%lu",
+                path, (unsigned long)GetLastError());
+        return NULL;
+    }
+    if (candidate == g_self_module || GetProcAddress(candidate, "MacTorqDIVersion") != NULL) {
+        mtq_log("mtq_load_real_dinput8: rejecting \"%s\" (it is MacTorqDI, not Wine's builtin)", path);
+        FreeLibrary(candidate);
+        return NULL;
+    }
+    if (GetProcAddress(candidate, "DirectInput8Create") == NULL) {
+        mtq_log("mtq_load_real_dinput8: rejecting \"%s\" (no DirectInput8Create export)", path);
+        FreeLibrary(candidate);
+        return NULL;
+    }
+    mtq_log("mtq_load_real_dinput8: loaded real dinput8 from \"%s\"", path);
+    return candidate;
+}
+
 static void mtq_load_real_dinput8(void) {
     if (g_real_dinput8 != NULL) return;
 
     char path[MAX_PATH];
     HMODULE mod = NULL;
 
-    /* 1. Try dinput8_orig.dll next to this DLL */
+    /* 1. dinput8_orig.dll next to this DLL */
     if (g_self_module && GetModuleFileNameA(g_self_module, path, MAX_PATH) > 0) {
         char *slash = strrchr(path, '\\');
         if (slash) {
             strcpy(slash + 1, "dinput8_orig.dll");
-            mod = LoadLibraryA(path);
+            mod = mtq_try_load_candidate(path);
         }
     }
 
-    /* 2. Try dinput8_orig.dll in system32 */
+    /* 2. dinput8_orig.dll in system32 (where CrossOverManager stages Wine's builtin) */
     if (!mod && GetSystemDirectoryA(path, MAX_PATH) > 0) {
         strncat(path, "\\dinput8_orig.dll", MAX_PATH - strlen(path) - 1);
-        mod = LoadLibraryA(path);
+        mod = mtq_try_load_candidate(path);
     }
 
-    /* 3. Try system32\dinput8.dll if it isn't our own module */
+    /* 3. dinput8_orig.dll anywhere on the loader search path */
+    if (!mod) {
+        mod = mtq_try_load_candidate("dinput8_orig.dll");
+    }
+
+    /* 4. system32\dinput8.dll, in case this copy of MacTorqDI is the game-local one
+     *    and system32 still holds Wine's builtin. Rejected if it is MacTorqDI too. */
     if (!mod && GetSystemDirectoryA(path, MAX_PATH) > 0) {
         strncat(path, "\\dinput8.dll", MAX_PATH - strlen(path) - 1);
-        HMODULE candidate = LoadLibraryA(path);
-        if (candidate && candidate != g_self_module) {
-            mod = candidate;
-        } else if (candidate == g_self_module) {
-            FreeLibrary(candidate);
-        }
+        mod = mtq_try_load_candidate(path);
     }
 
     if (mod) {
@@ -473,6 +674,115 @@ static void mtq_load_real_dinput8(void) {
         g_pfn_DllCanUnloadNow    = (PFN_DllCanUnloadNow)(void *)GetProcAddress(mod, "DllCanUnloadNow");
         g_pfn_DllGetClassObject  = (PFN_DllGetClassObject)(void *)GetProcAddress(mod, "DllGetClassObject");
         g_pfn_GetdfDIJoystick    = (PFN_GetdfDIJoystick)(void *)GetProcAddress(mod, "GetdfDIJoystick");
+        mtq_log("mtq_load_real_dinput8: DirectInput8Create=%p DllGetClassObject=%p GetdfDIJoystick=%p",
+                (void *)g_pfn_DirectInput8Create, (void *)g_pfn_DllGetClassObject,
+                (void *)g_pfn_GetdfDIJoystick);
+    } else {
+        mtq_log("mtq_load_real_dinput8: FAILED — no real dinput8 found. Input forwarding is dead; "
+                "stage Wine's builtin dinput8.dll as dinput8_orig.dll in system32.");
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Wheel identification & DI8DEVTYPE upgrade
+ * -------------------------------------------------------------------------- */
+
+static LONG g_hello_sent = 0;
+
+/* HEARTBEAT every 500 ms is MacTorq's only proof the game is alive. Without it a game that
+ * crashes with an infinite-duration effect playing leaves that torque on the wheel forever. */
+static DWORD WINAPI mtq_heartbeat_thread(LPVOID unused) {
+    (void)unused;
+    for (;;) {
+        Sleep(500);
+        mtq_heartbeat hb; /* counts are informational; MacTorq reads them from its own store */
+        memset(&hb, 0, sizeof(hb));
+        mtq_send_packet(MTQ_MSG_HEARTBEAT, &hb, sizeof(hb));
+    }
+    return 0;
+}
+
+static void mtq_start_heartbeat(void) {
+    /* Pin this DLL so a FreeLibrary can never unload code the thread is running. */
+    HMODULE pinned = NULL;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       (LPCSTR)&mtq_heartbeat_thread, &pinned);
+    HANDLE thread = CreateThread(NULL, 0, mtq_heartbeat_thread, NULL, 0, NULL);
+    if (thread) CloseHandle(thread);
+}
+
+/* Emits MTQ_MSG_HELLO at most once per game process, so MacTorq's bridge pill
+ * flips to CONNECTED as soon as F1 25 enumerates or opens the wheel — long
+ * before the first force-feedback effect is created. */
+static void mtq_emit_hello_once(uint16_t vid, uint16_t pid, const char *name, BOOL wide) {
+    if (InterlockedCompareExchange(&g_hello_sent, 1, 0) != 0) return;
+
+    mtq_hello hello;
+    memset(&hello, 0, sizeof(hello));
+    hello.proxy_version = MTQ_PROXY_VERSION;
+    hello.proxy_flags   = (sizeof(void *) == 8 ? MTQ_HELLO_FLAG_64BIT : 0)
+                        | (wide ? MTQ_HELLO_FLAG_WIDE_API : 0);
+    hello.vendor_id     = vid;
+    hello.product_id    = pid;
+
+    char exe_path[MAX_PATH];
+    if (GetModuleFileNameA(NULL, exe_path, MAX_PATH) > 0) {
+        const char *base = strrchr(exe_path, '\\');
+        snprintf(hello.exe_name, sizeof(hello.exe_name), "%.63s", base ? base + 1 : exe_path);
+    } else {
+        snprintf(hello.exe_name, sizeof(hello.exe_name), "unknown.exe");
+    }
+
+    if (name && name[0]) {
+        snprintf(hello.device_name, sizeof(hello.device_name), "%.63s", name);
+    } else {
+        strncpy(hello.device_name, "MacTorq DirectInput Wheel", sizeof(hello.device_name) - 1);
+    }
+
+    mtq_send_packet(MTQ_MSG_HELLO, &hello, sizeof(hello));
+    mtq_log("HELLO sent: exe=%s device=\"%s\" vid=%04X pid=%04X wide=%d",
+            hello.exe_name, hello.device_name, vid, pid, wide ? 1 : 0);
+    mtq_start_heartbeat();
+}
+
+/* Is this DirectInput device instance a force-feedback racing wheel?
+ * Wine reports the G29 as DI8DEVTYPE_JOYSTICK, so the VID/PID and the product
+ * name both get a vote alongside whatever type Wine already assigned. */
+static BOOL mtq_instance_is_wheel(DWORD dwDevType, const GUID *guidProduct, const char *name) {
+    DWORD base = dwDevType & 0xFFu;
+    if (base == DI8DEVTYPE_KEYBOARD || base == DI8DEVTYPE_MOUSE) return FALSE;
+    if (base == DI8DEVTYPE_DRIVING) return TRUE;
+
+    if (guidProduct) {
+        uint16_t vid = (uint16_t)(guidProduct->Data1 & 0xFFFFu);
+        if (mtq_is_wheel_vendor(vid)) return TRUE;
+    }
+    return mtq_name_looks_like_wheel(name);
+}
+
+/* Re-types a device as a three-pedal driving controller, preserving the HID flag. */
+static DWORD mtq_upgrade_devtype(DWORD dwDevType) {
+    if ((dwDevType & 0xFFu) == DI8DEVTYPE_DRIVING && (dwDevType & 0xFF00u) != 0) {
+        return dwDevType; /* already a typed driving device */
+    }
+    return (dwDevType & ~(DWORD)0xFFFFu)
+         | ((DWORD)DI8DEVTYPEDRIVING_THREEPEDALS << 8)
+         | (DWORD)DI8DEVTYPE_DRIVING;
+}
+
+/* Repairs guidProduct only when Wine left it without a usable VID/PID.
+ * A correct value is never clobbered: F1 25 matches its "YES G29" controller
+ * preset on this GUID, and guidInstance (used by CreateDevice) is left alone. */
+static void mtq_fix_product_guid(GUID *guidProduct, const char *name) {
+    if (!guidProduct) return;
+    uint16_t vid = (uint16_t)(guidProduct->Data1 & 0xFFFFu);
+    uint16_t pid = (uint16_t)((guidProduct->Data1 >> 16) & 0xFFFFu);
+    if (vid != 0 && pid != 0) return; /* Wine already reported VID/PID correctly */
+
+    if (mtq_name_has(name, "g29") || mtq_name_has(name, "driving force gt")) {
+        guidProduct->Data1 = ((DWORD)MTQ_PID_LOGITECH_G29 << 16) | (DWORD)MTQ_VID_LOGITECH;
+        mtq_log("guidProduct had no VID/PID; set to %04X:%04X for \"%s\"",
+                MTQ_VID_LOGITECH, MTQ_PID_LOGITECH_G29, name ? name : "");
     }
 }
 
@@ -704,6 +1014,14 @@ static HRESULT STDMETHODCALLTYPE MtqEffect_SetParameters(MtqEffect *This, const 
     if (!(dwFlags & DIEP_NODOWNLOAD)) {
         mtq_send_packet(MTQ_MSG_EFFECT_SET, &This->wire, sizeof(This->wire));
     }
+    /* Called at frame rate; rate-limited so the trace log stays readable. */
+    if (mtq_log_effect_throttled()) {
+        mtq_log("SetParameters: effect_id=%u type=%u constant=%d periodic=%u gain=%u proj=%.3f flags=0x%08lX",
+                (unsigned)This->wire.effect_id, (unsigned)This->wire.effect_type,
+                (int)This->wire.constant_magnitude, (unsigned)This->wire.periodic_magnitude,
+                (unsigned)This->wire.gain, (double)This->wire.axis_projection,
+                (unsigned long)dwFlags);
+    }
     return DI_OK;
 }
 
@@ -715,6 +1033,10 @@ static HRESULT STDMETHODCALLTYPE MtqEffect_Start(MtqEffect *This, DWORD dwIterat
     msg.iterations = This->wire.iterations;
     msg.flags      = (dwFlags & DIES_SOLO) ? MTQ_START_FLAG_SOLO : 0;
     mtq_send_packet(MTQ_MSG_EFFECT_START, &msg, sizeof(msg));
+    if (mtq_log_effect_throttled()) {
+        mtq_log("Start: effect_id=%u iterations=%u flags=0x%08lX",
+                (unsigned)msg.effect_id, (unsigned)msg.iterations, (unsigned long)dwFlags);
+    }
     return DI_OK;
 }
 
@@ -815,25 +1137,19 @@ struct MtqDevice {
     BOOL                 is_wide;
     DWORD                ff_state;
     BOOL                 hello_sent;
+    /* Resolved once in CreateDevice from the real device's instance info, so
+     * GetCapabilities can re-type the device without re-querying every call. */
+    BOOL                 is_wheel;
 };
 
+/* Reads VID/PID and product name off the wrapped real device, then emits HELLO. */
 static void mtq_send_hello_once(MtqDevice *This) {
     if (This->hello_sent) return;
     This->hello_sent = TRUE;
 
-    mtq_hello hello;
-    memset(&hello, 0, sizeof(hello));
-    hello.proxy_version = MTQ_PROXY_VERSION;
-    hello.proxy_flags   = (sizeof(void *) == 8 ? MTQ_HELLO_FLAG_64BIT : 0)
-                        | (This->is_wide ? MTQ_HELLO_FLAG_WIDE_API : 0);
-
-    char exe_path[MAX_PATH];
-    if (GetModuleFileNameA(NULL, exe_path, MAX_PATH) > 0) {
-        const char *base = strrchr(exe_path, '\\');
-        snprintf(hello.exe_name, sizeof(hello.exe_name), "%.63s", base ? base + 1 : exe_path);
-    } else {
-        snprintf(hello.exe_name, sizeof(hello.exe_name), "F1_25.exe");
-    }
+    uint16_t vid = 0, pid = 0;
+    char name[64];
+    name[0] = '\0';
 
     if (This->real_dev) {
         if (!This->is_wide) {
@@ -841,27 +1157,24 @@ static void mtq_send_hello_once(MtqDevice *This) {
             memset(&inst, 0, sizeof(inst));
             inst.dwSize = sizeof(inst);
             if (SUCCEEDED(This->real_dev->lpVtbl->GetDeviceInfo(This->real_dev, &inst))) {
-                hello.vendor_id  = (uint16_t)(inst.guidProduct.Data1 & 0xFFFF);
-                hello.product_id = (uint16_t)((inst.guidProduct.Data1 >> 16) & 0xFFFF);
-                snprintf(hello.device_name, sizeof(hello.device_name), "%.63s", inst.tszProductName);
+                vid = (uint16_t)(inst.guidProduct.Data1 & 0xFFFF);
+                pid = (uint16_t)((inst.guidProduct.Data1 >> 16) & 0xFFFF);
+                snprintf(name, sizeof(name), "%.63s", inst.tszProductName);
             }
         } else {
             MTQ_DIDEVICEINSTANCEW instw;
             memset(&instw, 0, sizeof(instw));
             instw.dwSize = sizeof(instw);
             if (SUCCEEDED(This->real_dev->lpVtbl->GetDeviceInfo(This->real_dev, &instw))) {
-                hello.vendor_id  = (uint16_t)(instw.guidProduct.Data1 & 0xFFFF);
-                hello.product_id = (uint16_t)((instw.guidProduct.Data1 >> 16) & 0xFFFF);
+                vid = (uint16_t)(instw.guidProduct.Data1 & 0xFFFF);
+                pid = (uint16_t)((instw.guidProduct.Data1 >> 16) & 0xFFFF);
                 WideCharToMultiByte(CP_UTF8, 0, instw.tszProductName, -1,
-                                    hello.device_name, (int)sizeof(hello.device_name) - 1, NULL, NULL);
+                                    name, (int)sizeof(name) - 1, NULL, NULL);
             }
         }
     }
-    if (hello.device_name[0] == '\0') {
-        strncpy(hello.device_name, "MacTorq DirectInput Wheel", sizeof(hello.device_name) - 1);
-    }
 
-    mtq_send_packet(MTQ_MSG_HELLO, &hello, sizeof(hello));
+    mtq_emit_hello_once(vid, pid, name, This->is_wide);
 }
 
 static HRESULT STDMETHODCALLTYPE MtqDevice_QueryInterface(MtqDevice *This, REFIID riid, LPVOID *ppvObj) {
@@ -883,9 +1196,10 @@ static ULONG STDMETHODCALLTYPE MtqDevice_AddRef(MtqDevice *This) {
 static ULONG STDMETHODCALLTYPE MtqDevice_Release(MtqDevice *This) {
     LONG ref = InterlockedDecrement(&This->ref_count);
     if (ref == 0) {
-        if (This->hello_sent) {
-            mtq_send_packet(MTQ_MSG_GOODBYE, NULL, 0);
-        }
+        /* No GOODBYE here. F1 25 releases and recreates its device objects on every
+         * menu transition; sending GOODBYE per device dropped MacTorq's bridge pill
+         * back to IDLE mid-session. GOODBYE is emitted once at DLL_PROCESS_DETACH. */
+        mtq_log("IDirectInputDevice8::Release -> device object destroyed");
         if (This->real_dev) {
             This->real_dev->lpVtbl->Release(This->real_dev);
         }
@@ -896,13 +1210,21 @@ static ULONG STDMETHODCALLTYPE MtqDevice_Release(MtqDevice *This) {
 
 static HRESULT STDMETHODCALLTYPE MtqDevice_GetCapabilities(MtqDevice *This, MTQ_DIDEVCAPS *lpDIDevCaps) {
     HRESULT hr = This->real_dev ? This->real_dev->lpVtbl->GetCapabilities(This->real_dev, lpDIDevCaps) : DI_OK;
-    if (SUCCEEDED(hr) && lpDIDevCaps) {
+    /* Only advertise force feedback for actual wheels. Claiming it for the Wine
+     * Mouse/Keyboard would make them appear as FFB devices to a game enumerating
+     * with DIEDFL_FORCEFEEDBACK. */
+    if (SUCCEEDED(hr) && lpDIDevCaps && This->is_wheel) {
         lpDIDevCaps->dwFlags |= DIDC_ATTACHED | DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE
                               | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS | DIDC_POSNEGSATURATION
                               | DIDC_DEADBAND | DIDC_STARTDELAY;
         if (lpDIDevCaps->dwFFSamplePeriod == 0)      lpDIDevCaps->dwFFSamplePeriod = 1000;
         if (lpDIDevCaps->dwFFMinTimeResolution == 0) lpDIDevCaps->dwFFMinTimeResolution = 1000;
         if (lpDIDevCaps->dwFFDriverVersion == 0)     lpDIDevCaps->dwFFDriverVersion = 0x0100;
+        /* Match the DI8DEVTYPE_DRIVING identity reported by EnumDevices/GetDeviceInfo. */
+        lpDIDevCaps->dwDevType = mtq_upgrade_devtype(lpDIDevCaps->dwDevType);
+        mtq_log("GetCapabilities -> devType=0x%08lX flags=0x%08lX axes=%lu buttons=%lu",
+                (unsigned long)lpDIDevCaps->dwDevType, (unsigned long)lpDIDevCaps->dwFlags,
+                (unsigned long)lpDIDevCaps->dwAxes, (unsigned long)lpDIDevCaps->dwButtons);
     }
     return hr;
 }
@@ -978,10 +1300,18 @@ static HRESULT STDMETHODCALLTYPE MtqDevice_SetProperty(MtqDevice *This, REFGUID 
 
 static HRESULT STDMETHODCALLTYPE MtqDevice_Acquire(MtqDevice *This) {
     mtq_send_hello_once(This);
-    return This->real_dev ? This->real_dev->lpVtbl->Acquire(This->real_dev) : DI_OK;
+    if (!This->real_dev) {
+        mtq_log("Acquire: no real device, returning DI_OK");
+        return DI_OK;
+    }
+    HRESULT hr = This->real_dev->lpVtbl->Acquire(This->real_dev);
+    mtq_log("Acquire -> hr=0x%08lX%s", (unsigned long)hr,
+            FAILED(hr) ? " (input will not be read — check cooperative level)" : "");
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE MtqDevice_Unacquire(MtqDevice *This) {
+    mtq_log("Unacquire");
     return This->real_dev ? This->real_dev->lpVtbl->Unacquire(This->real_dev) : DI_OK;
 }
 
@@ -1001,16 +1331,71 @@ static HRESULT STDMETHODCALLTYPE MtqDevice_SetEventNotification(MtqDevice *This,
     return This->real_dev ? This->real_dev->lpVtbl->SetEventNotification(This->real_dev, hEvent) : DI_OK;
 }
 
+/* F1 25 asks for DISCL_EXCLUSIVE | DISCL_FOREGROUND. Under CrossOver that makes
+ * Wine's winebus.sys/IOHID backend take the macOS IOHIDDevice for itself — MacTorq
+ * then loses the wheel — and Acquire() fails with DIERR_OTHERAPPHASPRIO whenever the
+ * game window is not focused, which is exactly how the controls screen ends up
+ * showing the G29 as disconnected. MacTorqDI serves force feedback itself and only
+ * needs Wine for input, so exclusive access is downgraded to non-exclusive. */
 static HRESULT STDMETHODCALLTYPE MtqDevice_SetCooperativeLevel(MtqDevice *This, HWND hwnd, DWORD dwFlags) {
-    return This->real_dev ? This->real_dev->lpVtbl->SetCooperativeLevel(This->real_dev, hwnd, dwFlags) : DI_OK;
+    DWORD safeFlags = (dwFlags & ~(DWORD)DISCL_EXCLUSIVE) | DISCL_NONEXCLUSIVE;
+
+    if (!This->real_dev) {
+        mtq_log("SetCooperativeLevel(hwnd=%p, 0x%08lX -> 0x%08lX): no real device, returning DI_OK",
+                (void *)hwnd, (unsigned long)dwFlags, (unsigned long)safeFlags);
+        return DI_OK;
+    }
+
+    HRESULT hr = This->real_dev->lpVtbl->SetCooperativeLevel(This->real_dev, hwnd, safeFlags);
+    mtq_log("SetCooperativeLevel(hwnd=%p, 0x%08lX -> 0x%08lX) hr=0x%08lX",
+            (void *)hwnd, (unsigned long)dwFlags, (unsigned long)safeFlags, (unsigned long)hr);
+
+    /* Retry fully permissive (non-exclusive + background) before giving up. */
+    if (FAILED(hr)) {
+        DWORD bg = DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
+        HRESULT hr2 = This->real_dev->lpVtbl->SetCooperativeLevel(This->real_dev, hwnd, bg);
+        mtq_log("SetCooperativeLevel retry with NONEXCLUSIVE|BACKGROUND hr=0x%08lX", (unsigned long)hr2);
+        if (SUCCEEDED(hr2)) return hr2;
+        /* Report success anyway: the game refuses to use a wheel whose cooperative
+         * level was rejected, and every call we actually depend on still works. */
+        mtq_log("SetCooperativeLevel still failing; reporting DI_OK so the game keeps the device");
+        return DI_OK;
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE MtqDevice_GetObjectInfo(MtqDevice *This, LPVOID pdidoi, DWORD dwObj, DWORD dwHow) {
     return This->real_dev ? This->real_dev->lpVtbl->GetObjectInfo(This->real_dev, pdidoi, dwObj, dwHow) : DI_OK;
 }
 
+/* Keeps the created device's reported identity consistent with what EnumDevices
+ * advertised: a three-pedal DI8DEVTYPE_DRIVING wheel. Without this the game
+ * re-reads DI8DEVTYPE_JOYSTICK here and falls back to its gamepad bindings. */
 static HRESULT STDMETHODCALLTYPE MtqDevice_GetDeviceInfo(MtqDevice *This, LPVOID pdidi) {
-    return This->real_dev ? This->real_dev->lpVtbl->GetDeviceInfo(This->real_dev, pdidi) : DI_OK;
+    if (!This->real_dev) return DI_OK;
+    HRESULT hr = This->real_dev->lpVtbl->GetDeviceInfo(This->real_dev, pdidi);
+    if (FAILED(hr) || !pdidi) return hr;
+
+    if (!This->is_wide) {
+        MTQ_DIDEVICEINSTANCEA *inst = (MTQ_DIDEVICEINSTANCEA *)pdidi;
+        if (inst->dwSize >= sizeof(MTQ_DIDEVICEINSTANCEA) &&
+            mtq_instance_is_wheel(inst->dwDevType, &inst->guidProduct, inst->tszProductName)) {
+            mtq_fix_product_guid(&inst->guidProduct, inst->tszProductName);
+            inst->dwDevType = mtq_upgrade_devtype(inst->dwDevType);
+        }
+    } else {
+        MTQ_DIDEVICEINSTANCEW *inst = (MTQ_DIDEVICEINSTANCEW *)pdidi;
+        if (inst->dwSize >= sizeof(MTQ_DIDEVICEINSTANCEW)) {
+            char name[MAX_PATH];
+            name[0] = '\0';
+            WideCharToMultiByte(CP_UTF8, 0, inst->tszProductName, -1, name, (int)sizeof(name) - 1, NULL, NULL);
+            if (mtq_instance_is_wheel(inst->dwDevType, &inst->guidProduct, name)) {
+                mtq_fix_product_guid(&inst->guidProduct, name);
+                inst->dwDevType = mtq_upgrade_devtype(inst->dwDevType);
+            }
+        }
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE MtqDevice_RunControlPanel(MtqDevice *This, HWND hwndOwner, DWORD dwFlags) {
@@ -1028,6 +1413,7 @@ static HRESULT STDMETHODCALLTYPE MtqDevice_CreateEffect(
     *ppdeff = NULL;
     const MtqEffectCatalogEntry *cat = mtq_lookup_effect(rguid);
     if (!cat) {
+        mtq_log_guid("CreateEffect: unsupported effect guid", rguid);
         return DIERR_UNSUPPORTED;
     }
 
@@ -1058,6 +1444,7 @@ static HRESULT STDMETHODCALLTYPE MtqDevice_CreateEffect(
 
     mtq_send_hello_once(This);
     mtq_send_packet(MTQ_MSG_EFFECT_SET, &eff->wire, sizeof(eff->wire));
+    mtq_log("CreateEffect: %s -> effect_id=%u (streaming to MacTorq)", cat->name_a, (unsigned)id);
 
     *ppdeff = eff;
     return DI_OK;
@@ -1287,12 +1674,17 @@ static HRESULT STDMETHODCALLTYPE MtqInput8_CreateDevice(
     if (!lplpDirectInputDevice) return E_POINTER;
     *lplpDirectInputDevice = NULL;
 
+    mtq_log_guid("IDirectInput8::CreateDevice guidInstance", rguid);
+
     LPVOID real_dev_ptr = NULL;
     if (This->real_di) {
         HRESULT hr = This->real_di->lpVtbl->CreateDevice(This->real_di, rguid, &real_dev_ptr, pUnkOuter);
         if (FAILED(hr)) {
+            mtq_log("IDirectInput8::CreateDevice failed in Wine, hr=0x%08lX", (unsigned long)hr);
             return hr;
         }
+    } else {
+        mtq_log("IDirectInput8::CreateDevice with no real dinput8 — device will have no input");
     }
 
     MtqDevice *wrap = (MtqDevice *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(MtqDevice));
@@ -1309,18 +1701,127 @@ static HRESULT STDMETHODCALLTYPE MtqInput8_CreateDevice(
     wrap->is_wide   = This->is_wide;
     wrap->ff_state  = DIGFFS_STOPPED | DIGFFS_EMPTY | DIGFFS_ACTUATORSON;
     wrap->hello_sent = FALSE;
+    wrap->is_wheel   = FALSE;
+
+    /* Classify the device once, and announce the bridge as soon as the wheel is
+     * opened rather than waiting for the first CreateEffect. */
+    if (wrap->real_dev) {
+        MTQ_DIDEVICEINSTANCEA inst;
+        memset(&inst, 0, sizeof(inst));
+        inst.dwSize = sizeof(inst);
+        if (!wrap->is_wide &&
+            SUCCEEDED(wrap->real_dev->lpVtbl->GetDeviceInfo(wrap->real_dev, &inst))) {
+            wrap->is_wheel = mtq_instance_is_wheel(inst.dwDevType, &inst.guidProduct, inst.tszProductName);
+            mtq_log("CreateDevice -> \"%s\" devType=0x%08lX isWheel=%d",
+                    inst.tszProductName, (unsigned long)inst.dwDevType, wrap->is_wheel ? 1 : 0);
+        } else if (wrap->is_wide) {
+            MTQ_DIDEVICEINSTANCEW instw;
+            memset(&instw, 0, sizeof(instw));
+            instw.dwSize = sizeof(instw);
+            if (SUCCEEDED(wrap->real_dev->lpVtbl->GetDeviceInfo(wrap->real_dev, &instw))) {
+                char name[MAX_PATH];
+                name[0] = '\0';
+                WideCharToMultiByte(CP_UTF8, 0, instw.tszProductName, -1, name, (int)sizeof(name) - 1, NULL, NULL);
+                wrap->is_wheel = mtq_instance_is_wheel(instw.dwDevType, &instw.guidProduct, name);
+                mtq_log("CreateDevice -> \"%s\" devType=0x%08lX isWheel=%d",
+                        name, (unsigned long)instw.dwDevType, wrap->is_wheel ? 1 : 0);
+            }
+        }
+        if (wrap->is_wheel) {
+            mtq_send_hello_once(wrap);
+        }
+    }
 
     *lplpDirectInputDevice = wrap;
     return DI_OK;
 }
 
+/* EnumDevices thunk context: the game's real callback plus the device type it
+ * originally asked for, so driving-only enumerations stay driving-only. */
+typedef struct MtqEnumDevicesCtx {
+    LPVOID cb;
+    LPVOID pvRef;
+    DWORD  requestedDevType;
+    BOOL   drivingOnly;
+} MtqEnumDevicesCtx;
+
+static BOOL CALLBACK mtq_enum_devices_thunk_a(const MTQ_DIDEVICEINSTANCEA *inst, LPVOID ref) {
+    MtqEnumDevicesCtx *ctx = (MtqEnumDevicesCtx *)ref;
+    MTQ_DIDEVICEINSTANCEA copy = *inst;
+    BOOL wheel = mtq_instance_is_wheel(copy.dwDevType, &copy.guidProduct, copy.tszProductName);
+
+    mtq_log("EnumDevices(A): \"%s\" devType=0x%08lX usage=%u/%u isWheel=%d",
+            copy.tszProductName, (unsigned long)copy.dwDevType,
+            copy.wUsagePage, copy.wUsage, wheel ? 1 : 0);
+
+    if (wheel) {
+        mtq_fix_product_guid(&copy.guidProduct, copy.tszProductName);
+        copy.dwDevType = mtq_upgrade_devtype(copy.dwDevType);
+        mtq_emit_hello_once((uint16_t)(copy.guidProduct.Data1 & 0xFFFF),
+                            (uint16_t)((copy.guidProduct.Data1 >> 16) & 0xFFFF),
+                            copy.tszProductName, FALSE);
+    } else if (ctx->drivingOnly) {
+        /* The game asked for driving devices only; don't hand it the gamepads and
+         * joysticks that widening the filter to DI8DEVCLASS_GAMECTRL pulled in. */
+        return DIENUM_CONTINUE;
+    }
+    return ((MTQ_LPDIENUMDEVICESCALLBACKA)ctx->cb)(&copy, ctx->pvRef);
+}
+
+static BOOL CALLBACK mtq_enum_devices_thunk_w(const MTQ_DIDEVICEINSTANCEW *inst, LPVOID ref) {
+    MtqEnumDevicesCtx *ctx = (MtqEnumDevicesCtx *)ref;
+    MTQ_DIDEVICEINSTANCEW copy = *inst;
+    char name[MAX_PATH];
+    name[0] = '\0';
+    WideCharToMultiByte(CP_UTF8, 0, copy.tszProductName, -1, name, (int)sizeof(name) - 1, NULL, NULL);
+    BOOL wheel = mtq_instance_is_wheel(copy.dwDevType, &copy.guidProduct, name);
+
+    mtq_log("EnumDevices(W): \"%s\" devType=0x%08lX usage=%u/%u isWheel=%d",
+            name, (unsigned long)copy.dwDevType, copy.wUsagePage, copy.wUsage, wheel ? 1 : 0);
+
+    if (wheel) {
+        mtq_fix_product_guid(&copy.guidProduct, name);
+        copy.dwDevType = mtq_upgrade_devtype(copy.dwDevType);
+        mtq_emit_hello_once((uint16_t)(copy.guidProduct.Data1 & 0xFFFF),
+                            (uint16_t)((copy.guidProduct.Data1 >> 16) & 0xFFFF),
+                            name, TRUE);
+    } else if (ctx->drivingOnly) {
+        return DIENUM_CONTINUE;
+    }
+    return ((MTQ_LPDIENUMDEVICESCALLBACKW)ctx->cb)(&copy, ctx->pvRef);
+}
+
+/* Wine filters on the device type it assigned, so asking it for DI8DEVTYPE_DRIVING
+ * drops the G29 before our callback can re-type it. The request is widened to
+ * DI8DEVCLASS_GAMECTRL and narrowed again inside the thunk. DIEDFL_FORCEFEEDBACK is
+ * likewise stripped because Wine reports no DIDC_FORCEFEEDBACK for the G29. */
 static HRESULT STDMETHODCALLTYPE MtqInput8_EnumDevices(
     MtqInput8 *This, DWORD dwDevType, LPVOID lpCallback, LPVOID pvRef, DWORD dwFlags
 ) {
-    if (!This->real_di || !lpCallback) return DIERR_INVALIDPARAM;
-    /* Strip DIEDFL_FORCEFEEDBACK so Wine's HID devices are enumerated even when Wine reports no FFB */
-    DWORD realFlags = dwFlags & ~(DWORD)DIEDFL_FORCEFEEDBACK;
-    return This->real_di->lpVtbl->EnumDevices(This->real_di, dwDevType, lpCallback, pvRef, realFlags);
+    if (!lpCallback) return DIERR_INVALIDPARAM;
+    if (!This->real_di) {
+        mtq_log("EnumDevices: no real dinput8 loaded, cannot enumerate");
+        return DIERR_NOTINITIALIZED;
+    }
+
+    DWORD realFlags   = dwFlags & ~(DWORD)DIEDFL_FORCEFEEDBACK;
+    DWORD realDevType = dwDevType;
+    BOOL  drivingOnly = (dwDevType == DI8DEVTYPE_DRIVING);
+    if (drivingOnly) {
+        realDevType = DI8DEVCLASS_GAMECTRL;
+    }
+
+    mtq_log("EnumDevices(devType=0x%08lX -> 0x%08lX, flags=0x%08lX -> 0x%08lX, wide=%d)",
+            (unsigned long)dwDevType, (unsigned long)realDevType,
+            (unsigned long)dwFlags, (unsigned long)realFlags, This->is_wide ? 1 : 0);
+
+    MtqEnumDevicesCtx ctx = { lpCallback, pvRef, dwDevType, drivingOnly };
+    HRESULT hr = This->real_di->lpVtbl->EnumDevices(
+        This->real_di, realDevType,
+        This->is_wide ? (LPVOID)mtq_enum_devices_thunk_w : (LPVOID)mtq_enum_devices_thunk_a,
+        &ctx, realFlags);
+    mtq_log("EnumDevices -> hr=0x%08lX", (unsigned long)hr);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE MtqInput8_GetDeviceStatus(MtqInput8 *This, REFGUID rguidInstance) {
@@ -1332,7 +1833,12 @@ static HRESULT STDMETHODCALLTYPE MtqInput8_RunControlPanel(MtqInput8 *This, HWND
 }
 
 static HRESULT STDMETHODCALLTYPE MtqInput8_Initialize(MtqInput8 *This, HINSTANCE hinst, DWORD dwVersion) {
-    return This->real_di ? This->real_di->lpVtbl->Initialize(This->real_di, hinst, dwVersion) : DI_OK;
+    /* The COM path (CoCreateInstance) always lands here: the object is created
+     * uninitialized and the game calls Initialize with DIRECTINPUT_VERSION. */
+    HRESULT hr = This->real_di ? This->real_di->lpVtbl->Initialize(This->real_di, hinst, dwVersion) : DI_OK;
+    mtq_log("IDirectInput8::Initialize(version=0x%04lX) -> hr=0x%08lX",
+            (unsigned long)dwVersion, (unsigned long)hr);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE MtqInput8_FindDevice(MtqInput8 *This, REFGUID rguidClass, LPCVOID ptszName, LPGUID pguidInstance) {
@@ -1368,6 +1874,157 @@ static const MtqInput8Vtbl g_mtq_input8_vtbl = {
 };
 
 /* --------------------------------------------------------------------------
+ * Object construction helpers shared by DirectInput8Create and the class factory
+ * -------------------------------------------------------------------------- */
+
+/* Wraps a raw Wine IDirectInput8A/W in MtqInput8. Takes ownership of real_di_ptr. */
+static HRESULT mtq_wrap_input8(LPVOID real_di_ptr, BOOL is_wide, LPVOID *out) {
+    MtqInput8 *wrap = (MtqInput8 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(MtqInput8));
+    if (!wrap) {
+        if (real_di_ptr) {
+            ((IUnknown *)real_di_ptr)->lpVtbl->Release((IUnknown *)real_di_ptr);
+        }
+        return DIERR_OUTOFMEMORY;
+    }
+    wrap->lpVtbl    = &g_mtq_input8_vtbl;
+    wrap->ref_count = 1;
+    wrap->real_di   = (MtqInput8 *)real_di_ptr;
+    wrap->is_wide   = is_wide;
+    *out = wrap;
+    return DI_OK;
+}
+
+/* Wraps a raw Wine IDirectInputDevice8A/W in MtqDevice. Takes ownership of real_dev_ptr. */
+static HRESULT mtq_wrap_device(LPVOID real_dev_ptr, BOOL is_wide, LPVOID *out) {
+    MtqDevice *wrap = (MtqDevice *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(MtqDevice));
+    if (!wrap) {
+        if (real_dev_ptr) {
+            ((IUnknown *)real_dev_ptr)->lpVtbl->Release((IUnknown *)real_dev_ptr);
+        }
+        return DIERR_OUTOFMEMORY;
+    }
+    wrap->lpVtbl     = &g_mtq_device_vtbl;
+    wrap->ref_count  = 1;
+    wrap->real_dev   = (MtqDevice *)real_dev_ptr;
+    wrap->is_wide    = is_wide;
+    wrap->ff_state   = DIGFFS_STOPPED | DIGFFS_EMPTY | DIGFFS_ACTUATORSON;
+    wrap->hello_sent = FALSE;
+    wrap->is_wheel   = FALSE;
+    *out = wrap;
+    return DI_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * IClassFactory Proxy Wrapper
+ *
+ * F1_25.exe does not call DirectInput8Create. It calls
+ *   CoCreateInstance(CLSID_DirectInput8, NULL, CLSCTX_INPROC_SERVER, IID_IDirectInput8W, &pDI)
+ * which COM resolves through this DLL's DllGetClassObject -> IClassFactory::CreateInstance
+ * -> IDirectInput8W::Initialize(). Forwarding DllGetClassObject straight to Wine handed
+ * the game a raw Wine IDirectInput8W, so MacTorqDI was never in the call path at all:
+ * no MTQ_MSG_HELLO, no effect interception, and the wheel never re-typed as a driving
+ * device. Wrapping the factory puts MtqInput8 back in front of every COM-created object.
+ * -------------------------------------------------------------------------- */
+
+typedef struct MtqClassFactory MtqClassFactory;
+
+typedef struct MtqClassFactoryVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(MtqClassFactory *This, REFIID riid, LPVOID *ppvObj);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(MtqClassFactory *This);
+    ULONG   (STDMETHODCALLTYPE *Release)(MtqClassFactory *This);
+    HRESULT (STDMETHODCALLTYPE *CreateInstance)(MtqClassFactory *This, LPUNKNOWN pUnkOuter, REFIID riid, LPVOID *ppvObj);
+    HRESULT (STDMETHODCALLTYPE *LockServer)(MtqClassFactory *This, BOOL fLock);
+} MtqClassFactoryVtbl;
+
+struct MtqClassFactory {
+    const MtqClassFactoryVtbl *lpVtbl;
+    LONG                       ref_count;
+    IClassFactory             *real_factory;
+    /* TRUE for CLSID_DirectInput8, FALSE for CLSID_DirectInputDevice8. */
+    BOOL                       is_input8;
+};
+
+static HRESULT STDMETHODCALLTYPE MtqClassFactory_QueryInterface(
+    MtqClassFactory *This, REFIID riid, LPVOID *ppvObj
+) {
+    if (!ppvObj) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &MTQ_IID_IClassFactory)) {
+        *ppvObj = This;
+        InterlockedIncrement(&This->ref_count);
+        return S_OK;
+    }
+    *ppvObj = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE MtqClassFactory_AddRef(MtqClassFactory *This) {
+    return (ULONG)InterlockedIncrement(&This->ref_count);
+}
+
+static ULONG STDMETHODCALLTYPE MtqClassFactory_Release(MtqClassFactory *This) {
+    LONG ref = InterlockedDecrement(&This->ref_count);
+    if (ref == 0) {
+        if (This->real_factory) {
+            This->real_factory->lpVtbl->Release(This->real_factory);
+        }
+        HeapFree(GetProcessHeap(), 0, This);
+    }
+    return (ULONG)ref;
+}
+
+static HRESULT STDMETHODCALLTYPE MtqClassFactory_CreateInstance(
+    MtqClassFactory *This, LPUNKNOWN pUnkOuter, REFIID riid, LPVOID *ppvObj
+) {
+    if (!ppvObj) return E_POINTER;
+    *ppvObj = NULL;
+    if (!This->real_factory) return CLASS_E_CLASSNOTAVAILABLE;
+
+    mtq_log_guid("IClassFactory::CreateInstance riid", riid);
+
+    LPVOID real_obj = NULL;
+    HRESULT hr = This->real_factory->lpVtbl->CreateInstance(This->real_factory, pUnkOuter, riid, &real_obj);
+    if (FAILED(hr) || !real_obj) {
+        mtq_log("IClassFactory::CreateInstance failed in Wine, hr=0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+
+    if (This->is_input8) {
+        if (IsEqualIID(riid, &MTQ_IID_IDirectInput8W) || IsEqualIID(riid, &MTQ_IID_IDirectInput8A)) {
+            BOOL wide = IsEqualIID(riid, &MTQ_IID_IDirectInput8W) ? TRUE : FALSE;
+            hr = mtq_wrap_input8(real_obj, wide, ppvObj);
+            mtq_log("IClassFactory::CreateInstance -> wrapped IDirectInput8%s in MtqInput8 (hr=0x%08lX)",
+                    wide ? "W" : "A", (unsigned long)hr);
+            return hr;
+        }
+    } else {
+        if (IsEqualIID(riid, &MTQ_IID_IDirectInputDevice8W) || IsEqualIID(riid, &MTQ_IID_IDirectInputDevice8A)) {
+            BOOL wide = IsEqualIID(riid, &MTQ_IID_IDirectInputDevice8W) ? TRUE : FALSE;
+            hr = mtq_wrap_device(real_obj, wide, ppvObj);
+            mtq_log("IClassFactory::CreateInstance -> wrapped IDirectInputDevice8%s in MtqDevice (hr=0x%08lX)",
+                    wide ? "W" : "A", (unsigned long)hr);
+            return hr;
+        }
+    }
+
+    /* Some other interface on the same class — hand back Wine's object untouched. */
+    mtq_log("IClassFactory::CreateInstance -> unwrapped passthrough");
+    *ppvObj = real_obj;
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE MtqClassFactory_LockServer(MtqClassFactory *This, BOOL fLock) {
+    return This->real_factory ? This->real_factory->lpVtbl->LockServer(This->real_factory, fLock) : S_OK;
+}
+
+static const MtqClassFactoryVtbl g_mtq_class_factory_vtbl = {
+    MtqClassFactory_QueryInterface,
+    MtqClassFactory_AddRef,
+    MtqClassFactory_Release,
+    MtqClassFactory_CreateInstance,
+    MtqClassFactory_LockServer
+};
+
+/* --------------------------------------------------------------------------
  * Exported dinput8.dll Entry Points
  * -------------------------------------------------------------------------- */
 
@@ -1381,30 +2038,22 @@ HRESULT WINAPI DirectInput8Create(
     (void)g_mtq_signature;
 
     mtq_load_real_dinput8();
+    mtq_log_guid("DirectInput8Create riid", riidltf);
 
     LPVOID real_di_ptr = NULL;
     if (g_pfn_DirectInput8Create) {
         HRESULT hr = g_pfn_DirectInput8Create(hinst, dwVersion, riidltf, &real_di_ptr, punkOuter);
         if (FAILED(hr)) {
+            mtq_log("DirectInput8Create: Wine returned hr=0x%08lX", (unsigned long)hr);
             return hr;
         }
     }
 
-    MtqInput8 *wrap = (MtqInput8 *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(MtqInput8));
-    if (!wrap) {
-        if (real_di_ptr) {
-            ((IUnknown *)real_di_ptr)->lpVtbl->Release((IUnknown *)real_di_ptr);
-        }
-        return DIERR_OUTOFMEMORY;
-    }
-
-    wrap->lpVtbl    = &g_mtq_input8_vtbl;
-    wrap->ref_count = 1;
-    wrap->real_di   = (MtqInput8 *)real_di_ptr;
-    wrap->is_wide   = IsEqualIID(riidltf, &MTQ_IID_IDirectInput8W) ? TRUE : FALSE;
-
-    *ppvOut = wrap;
-    return DI_OK;
+    BOOL wide = IsEqualIID(riidltf, &MTQ_IID_IDirectInput8W) ? TRUE : FALSE;
+    HRESULT hr = mtq_wrap_input8(real_di_ptr, wide, ppvOut);
+    mtq_log("DirectInput8Create(version=0x%04lX, %s) -> MtqInput8 hr=0x%08lX",
+            (unsigned long)dwVersion, wide ? "W" : "A", (unsigned long)hr);
+    return hr;
 }
 
 HRESULT WINAPI DllCanUnloadNow(void) {
@@ -1413,8 +2062,53 @@ HRESULT WINAPI DllCanUnloadNow(void) {
 }
 
 HRESULT WINAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID *ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+
     mtq_load_real_dinput8();
-    return g_pfn_DllGetClassObject ? g_pfn_DllGetClassObject(rclsid, riid, ppv) : CLASS_E_CLASSNOTAVAILABLE;
+    mtq_log_guid("DllGetClassObject rclsid", rclsid);
+    mtq_log_guid("DllGetClassObject riid", riid);
+
+    if (!g_pfn_DllGetClassObject) {
+        mtq_log("DllGetClassObject: real dinput8 has no DllGetClassObject export");
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+
+    HRESULT hr = g_pfn_DllGetClassObject(rclsid, riid, ppv);
+    if (FAILED(hr) || !*ppv) {
+        mtq_log("DllGetClassObject: Wine returned hr=0x%08lX", (unsigned long)hr);
+        return hr;
+    }
+
+    BOOL isInput8 = IsEqualCLSID(rclsid, &MTQ_CLSID_DirectInput8) ? TRUE : FALSE;
+    BOOL isDevice8 = IsEqualCLSID(rclsid, &MTQ_CLSID_DirectInputDevice8) ? TRUE : FALSE;
+    if ((!isInput8 && !isDevice8) || !IsEqualIID(riid, &MTQ_IID_IClassFactory)) {
+        mtq_log("DllGetClassObject: passing through unwrapped (not a DirectInput8 class factory)");
+        return hr;
+    }
+
+    MtqClassFactory *wrap = (MtqClassFactory *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                                        sizeof(MtqClassFactory));
+    if (!wrap) {
+        ((IUnknown *)*ppv)->lpVtbl->Release((IUnknown *)*ppv);
+        *ppv = NULL;
+        return E_OUTOFMEMORY;
+    }
+    wrap->lpVtbl       = &g_mtq_class_factory_vtbl;
+    wrap->ref_count    = 1;
+    wrap->real_factory = (IClassFactory *)*ppv;
+    wrap->is_input8    = isInput8;
+    *ppv = wrap;
+
+    mtq_log("DllGetClassObject: returning MacTorqDI class factory for %s",
+            isInput8 ? "CLSID_DirectInput8" : "CLSID_DirectInputDevice8");
+    return S_OK;
+}
+
+/* Marker export: lets mtq_try_load_candidate recognise another copy of MacTorqDI
+ * and refuse to chain two proxies together. Also handy for verifying an install. */
+DWORD WINAPI MacTorqDIVersion(void) {
+    return (DWORD)MTQ_PROXY_VERSION;
 }
 
 HRESULT WINAPI DllRegisterServer(void) {
@@ -1432,14 +2126,31 @@ LPCVOID WINAPI GetdfDIJoystick(void) {
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     switch (fdwReason) {
-    case DLL_PROCESS_ATTACH:
+    case DLL_PROCESS_ATTACH: {
         g_self_module = hinstDLL;
         DisableThreadLibraryCalls(hinstDLL);
         InitializeCriticalSection(&g_lock);
         g_lock_init = TRUE;
         QueryPerformanceFrequency(&g_qpc_freq);
+
+        char exe[MAX_PATH], self[MAX_PATH];
+        exe[0] = self[0] = '\0';
+        GetModuleFileNameA(NULL, exe, MAX_PATH);
+        GetModuleFileNameA(hinstDLL, self, MAX_PATH);
+        mtq_log("==== MacTorqDI %u.%u.%u attached (%u-bit) ====",
+                (unsigned)(MTQ_PROXY_VERSION >> 16), (unsigned)((MTQ_PROXY_VERSION >> 8) & 0xFF),
+                (unsigned)(MTQ_PROXY_VERSION & 0xFF), (unsigned)(sizeof(void *) * 8));
+        mtq_log("host exe  : %s", exe);
+        mtq_log("proxy dll : %s", self);
         break;
+    }
     case DLL_PROCESS_DETACH:
+        mtq_log("==== MacTorqDI detaching ====");
+        if (g_log_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_log_handle);
+            g_log_handle = INVALID_HANDLE_VALUE;
+            g_log_enabled = FALSE;
+        }
         if (g_lock_init) {
             if (g_udp_socket != INVALID_SOCKET) {
                 mtq_send_packet(MTQ_MSG_GOODBYE, NULL, 0);

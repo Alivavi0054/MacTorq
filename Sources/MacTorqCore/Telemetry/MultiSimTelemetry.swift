@@ -95,6 +95,21 @@ public struct ACGraphicsPage: Sendable, Equatable {
     public var surfaceGrip: Float = 1.0
     public var isInPit: Int32 = 0
 
+    // Lap timing and position, present only in the full `SPageFileGraphic` layout that the
+    // game itself publishes. The compact test/bridge page leaves `hasLapData` false.
+    public var hasLapData = false
+    public var completedLaps: Int32 = 0
+    public var currentLapTimeMs: Int32 = 0
+    public var lastLapTimeMs: Int32 = 0
+    public var bestLapTimeMs: Int32 = 0
+    /// 0...1 progress along the track spline.
+    public var normalizedCarPosition: Float = 0
+    public var carCoordinates = SIMD3<Float>()
+    public var isInPitLane: Int32 = 0
+
+    /// Size of AC's `SPageFileGraphic` up to and including `surfaceGrip`.
+    public static let fullLayoutByteSize = 284
+
     public init() {}
 }
 
@@ -108,6 +123,12 @@ public struct ACStaticPage: Sendable, Equatable {
     public var maxPower: Float = 400
     public var carModel: String = "ac_car"
     public var trackName: String = "ac_track"
+    public var trackConfiguration: String = ""
+    /// Track length in metres (`trackSPlineLength`); 0 when the page did not carry it.
+    public var trackSplineLength: Float = 0
+
+    /// Size of AC's `SPageFileStatic` up to and including `trackConfiguration`.
+    public static let fullLayoutByteSize = 590
 
     public init() {}
 }
@@ -222,20 +243,58 @@ public enum AssettoCorsaTelemetryParser {
         let rawStatus = try r.i32()
         g.status = ACStatus(rawValue: rawStatus) ?? .live
         g.sessionType = try r.i32()
-        g.surfaceGrip = try r.f32()
-        if r.remaining >= 4 {
-            g.isInPit = try r.i32()
+        guard bytes.count >= ACGraphicsPage.fullLayoutByteSize else {
+            g.surfaceGrip = try r.f32()
+            if r.remaining >= 4 {
+                g.isInPit = try r.i32()
+            }
+            return g
         }
+        // Full SPageFileGraphic: four wchar_t[15] time strings sit between `session` and
+        // `completedLaps`, so the numeric fields start at 132.
+        try r.seek(to: 132)
+        g.completedLaps = try r.i32()
+        _ = try r.i32() // position
+        g.currentLapTimeMs = try r.i32()
+        g.lastLapTimeMs = try r.i32()
+        g.bestLapTimeMs = try r.i32()
+        try r.seek(to: 160)
+        g.isInPit = try r.i32()
+        try r.seek(to: 248) // after tyreCompound wchar_t[33] and replayTimeMultiplier
+        g.normalizedCarPosition = try r.f32()
+        g.carCoordinates = SIMD3(try r.f32(), try r.f32(), try r.f32())
+        try r.seek(to: 276)
+        g.isInPitLane = try r.i32()
+        g.surfaceGrip = try r.f32()
+        g.hasLapData = true
         return g
     }
 
+    /// Encodes the compact page, or the game's full layout when `g.hasLapData` is set.
     public static func encodeGraphics(_ g: ACGraphicsPage) -> [UInt8] {
-        var w = ByteWriter(capacity: 24)
+        var w = ByteWriter(capacity: ACGraphicsPage.fullLayoutByteSize)
         w.i32(g.packetId)
         w.i32(g.status.rawValue)
         w.i32(g.sessionType)
-        w.f32(g.surfaceGrip)
+        guard g.hasLapData else {
+            w.f32(g.surfaceGrip)
+            w.i32(g.isInPit)
+            return w.bytes
+        }
+        w.zeros(120) // currentTime, lastTime, bestTime, split
+        w.i32(g.completedLaps)
+        w.i32(1)
+        w.i32(g.currentLapTimeMs)
+        w.i32(g.lastLapTimeMs)
+        w.i32(g.bestLapTimeMs)
+        w.zeros(8) // sessionTimeLeft, distanceTraveled
         w.i32(g.isInPit)
+        w.zeros(84) // sector fields, numberOfLaps, tyreCompound, padding, replayTimeMultiplier
+        w.f32(g.normalizedCarPosition)
+        w.f32(g.carCoordinates.x); w.f32(g.carCoordinates.y); w.f32(g.carCoordinates.z)
+        w.zeros(12) // penaltyTime, flag, idealLineOn
+        w.i32(g.isInPitLane)
+        w.f32(g.surfaceGrip)
         return w.bytes
     }
 
@@ -245,19 +304,61 @@ public enum AssettoCorsaTelemetryParser {
         }
         var r = ByteReader(bytes)
         var s = ACStaticPage()
-        s.maxRpm = try r.i32()
-        s.maxFuel = try r.f32()
+        guard bytes.count >= ACStaticPage.fullLayoutByteSize else {
+            s.maxRpm = try r.i32()
+            s.maxFuel = try r.f32()
+            s.maxTorque = try r.f32()
+            s.maxPower = try r.f32()
+            return s
+        }
+        // Full SPageFileStatic: version strings, session/car counts, then wchar_t[33] names.
+        try r.seek(to: 68)
+        s.carModel = try wideString(&r, count: 33)
+        s.trackName = try wideString(&r, count: 33)
+        try r.seek(to: 404)
         s.maxTorque = try r.f32()
         s.maxPower = try r.f32()
+        s.maxRpm = try r.i32()
+        s.maxFuel = try r.f32()
+        try r.seek(to: 520)
+        s.trackSplineLength = try r.f32()
+        s.trackConfiguration = try wideString(&r, count: 33)
         return s
     }
 
+    /// Reads a NUL-terminated UTF-16LE `wchar_t[count]` field (Windows `wchar_t` is 2 bytes).
+    static func wideString(_ r: inout ByteReader, count: Int) throws -> String {
+        var units: [UInt16] = []
+        for _ in 0..<count { units.append(try r.u16()) }
+        return String(decoding: units.prefix { $0 != 0 }, as: UTF16.self)
+    }
+
+    /// Encodes the compact page, or the game's full layout when `s.trackSplineLength` is set.
     public static func encodeStatic(_ s: ACStaticPage) -> [UInt8] {
-        var w = ByteWriter(capacity: 24)
-        w.i32(s.maxRpm)
-        w.f32(s.maxFuel)
+        var w = ByteWriter(capacity: ACStaticPage.fullLayoutByteSize)
+        guard s.trackSplineLength > 0 else {
+            w.i32(s.maxRpm)
+            w.f32(s.maxFuel)
+            w.f32(s.maxTorque)
+            w.f32(s.maxPower)
+            return w.bytes
+        }
+        func wide(_ text: String) {
+            let units = Array(text.utf16.prefix(32))
+            for u in units { w.u16(u) }
+            w.zeros((33 - units.count) * 2)
+        }
+        w.zeros(68)
+        wide(s.carModel)
+        wide(s.trackName)
+        w.zeros(404 - 200)
         w.f32(s.maxTorque)
         w.f32(s.maxPower)
+        w.i32(s.maxRpm)
+        w.f32(s.maxFuel)
+        w.zeros(520 - 420)
+        w.f32(s.trackSplineLength)
+        wide(s.trackConfiguration)
         return w.bytes
     }
 }
@@ -591,18 +692,18 @@ extension TelemetryState {
         mx.frontWheelsAngle = p.steerAngle * 0.35
 
         var ct = F1CarTelemetry()
-        ct.speedKph = UInt16(clamping: max(0, Int(p.speedKmh.rounded())))
+        ct.speedKph = UInt16(clamping: max(0, safeRoundedInt(p.speedKmh)))
         ct.throttle = clamp(p.gas, 0, 1)
         ct.brake = clamp(p.brake, 0, 1)
         ct.steer = clamp(p.steerAngle, -1, 1)
-        ct.clutch = UInt8(clamping: Int((clamp(1.0 - p.clutch, 0, 1) * 100.0).rounded()))
+        ct.clutch = UInt8(clamping: safeRoundedInt(clamp(1.0 - finiteOr(p.clutch), 0, 1) * 100.0))
         // AC gear: 0 = R (-1), 1 = N (0), 2 = 1st (1)...
         ct.gear = Int8(clamping: Int(p.gear) - 1)
         ct.engineRPM = UInt16(clamping: max(0, Int(p.rpms)))
         ct.drs = p.drs > 0.5 ? 1 : 0
         let maxRpm = UInt16(clamping: max(4000, Int(st.maxRpm)))
         let rpmRatio = Double(ct.engineRPM) / Double(maxRpm)
-        ct.revLightsPercent = UInt8(clamping: Int((clamp((rpmRatio - 0.75) / 0.25, 0, 1) * 100.0).rounded()))
+        ct.revLightsPercent = UInt8(clamping: safeRoundedInt(clamp((rpmRatio - 0.75) / 0.25, 0, 1) * 100.0))
         ct.tyresPressure = toF1Order(p.wheelsPressure)
 
         // Surface classification from kerbVibration, numberOfTyresOut, and tyreDirtyLevel
@@ -626,6 +727,10 @@ extension TelemetryState {
 
         var sess = F1SessionInfo()
         sess.gamePaused = (g.status == .pause || g.status == .replay) ? 1 : 0
+        if st.trackSplineLength > 0 {
+            sess.trackLength = UInt16(clamping: safeRoundedInt(st.trackSplineLength))
+            sess.trackName = st.trackConfiguration.isEmpty ? st.trackName : "\(st.trackName)/\(st.trackConfiguration)"
+        }
 
         let header = F1PacketHeader(
             packetFormat: 2025,
@@ -640,6 +745,20 @@ extension TelemetryState {
         ingest(.motion(header, motion), nowNs: nowNs)
         ingest(.motionEx(header, mx), nowNs: nowNs)
         ingest(.carTelemetry(header, ct, suggestedGear: ct.gear), nowNs: nowNs)
+
+        if g.hasLapData && st.trackSplineLength > 0 {
+            motion.worldPosition = g.carCoordinates
+            ingest(.motion(header, motion), nowNs: nowNs)
+            var lap = F1LapData()
+            lap.currentLapNum = UInt8(clamping: Int(g.completedLaps) + 1)
+            lap.currentLapTimeMs = UInt32(clamping: Int(g.currentLapTimeMs))
+            lap.lastLapTimeMs = UInt32(clamping: Int(g.lastLapTimeMs))
+            lap.lapDistance = clamp(finiteOr(g.normalizedCarPosition), 0, 1) * st.trackSplineLength
+            lap.pitStatus = (g.isInPit != 0 || g.isInPitLane != 0) ? 2 : 0
+            // AC's default rule: more than two wheels off the track invalidates the lap.
+            lap.currentLapInvalid = p.numberOfTyresOut > 2 ? 1 : 0
+            ingest(.lapData(header, lap), nowNs: nowNs)
+        }
     }
 
     /// Ingests a parsed `BeamNGPacket` (`BNG1` MotionSim or `OutGauge`) into `TelemetrySnapshot`.
@@ -693,7 +812,7 @@ extension TelemetryState {
 
             var ct = prev.carTelemetry
             if ct.speedKph == 0 || bm.speedMps > 0.5 {
-                ct.speedKph = UInt16(clamping: max(0, Int((bm.speedMps * 3.6).rounded())))
+                ct.speedKph = UInt16(clamping: max(0, safeRoundedInt(bm.speedMps * 3.6)))
             }
             if abs(bm.rollAcc) > 12.0 {
                 ct.surfaceType = SIMD4<UInt8>(
@@ -710,13 +829,13 @@ extension TelemetryState {
 
         case let .outGauge(og):
             var ct = prev.carTelemetry
-            ct.speedKph = UInt16(clamping: max(0, Int((og.speedMps * 3.6).rounded())))
+            ct.speedKph = UInt16(clamping: max(0, safeRoundedInt(og.speedMps * 3.6)))
             ct.throttle = clamp(og.throttle, 0, 1)
             ct.brake = clamp(og.brake, 0, 1)
-            ct.clutch = UInt8(clamping: Int((clamp(og.clutch, 0, 1) * 100.0).rounded()))
+            ct.clutch = UInt8(clamping: safeRoundedInt(clamp(finiteOr(og.clutch), 0, 1) * 100.0))
             ct.gear = og.normalizedGear
-            ct.engineRPM = UInt16(clamping: max(0, Int(og.rpm.rounded())))
-            ct.engineTemperature = UInt16(clamping: max(0, Int(og.engineTempC.rounded())))
+            ct.engineRPM = UInt16(clamping: max(0, safeRoundedInt(og.rpm)))
+            ct.engineTemperature = UInt16(clamping: max(0, safeRoundedInt(og.engineTempC)))
 
             var cs = prev.carStatus
             if cs.maxRPM == 0 { cs.maxRPM = 7500 }

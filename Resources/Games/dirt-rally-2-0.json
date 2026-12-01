@@ -1,0 +1,14 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "BeamNG.drive — Rally / Off-Road",
+  "executableName" : "dirtrally2.exe",
+  "id" : "dirt-rally-2-0",
+  "knownIssues" : [
+    "EGO Engine Direct3D 11 title; receives native 500 Hz DirectInput force feedback via MacTorqDI."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "DiRT Rally 2.0",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 690790,
+  "telemetrySource" : "none"
+}

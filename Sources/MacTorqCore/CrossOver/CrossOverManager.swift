@@ -26,6 +26,9 @@ public struct CrossOverBottle: Sendable, Equatable, Identifiable, Hashable {
     public var has32BitSyswow64: Bool
     public var proxyInstalled: Bool
     public var dllOverrideConfigured: Bool
+    /// Whether `winebus` is configured to expose racing wheels in hidraw mode.
+    /// Without this Wine silently drops the wheel (see `applyingWinebusHidraw`).
+    public var wheelHidrawConfigured: Bool
     public var f1ExecutableURL: URL?
 
     public init(
@@ -35,6 +38,7 @@ public struct CrossOverBottle: Sendable, Equatable, Identifiable, Hashable {
         has32BitSyswow64: Bool,
         proxyInstalled: Bool,
         dllOverrideConfigured: Bool,
+        wheelHidrawConfigured: Bool = false,
         f1ExecutableURL: URL? = nil
     ) {
         self.name = name
@@ -43,10 +47,11 @@ public struct CrossOverBottle: Sendable, Equatable, Identifiable, Hashable {
         self.has32BitSyswow64 = has32BitSyswow64
         self.proxyInstalled = proxyInstalled
         self.dllOverrideConfigured = dllOverrideConfigured
+        self.wheelHidrawConfigured = wheelHidrawConfigured
         self.f1ExecutableURL = f1ExecutableURL
     }
 
-    public var isReady: Bool { proxyInstalled && dllOverrideConfigured }
+    public var isReady: Bool { proxyInstalled && dllOverrideConfigured && wheelHidrawConfigured }
 }
 
 /// Discovers CrossOver bottles and installs/uninstalls the `MacTorqDI` `dinput8.dll` proxy and Wine registry overrides.
@@ -264,7 +269,35 @@ public final class CrossOverManager: @unchecked Sendable {
     }
 
     /// Inspects a single bottle directory at `bottleURL`.
+    /// Cached inspections keyed by bottle path. Inspection reads and scans `system.reg`
+    /// (~4.5 MB in a Steam prefix) and is reached from library scans, prefix discovery and the
+    /// once-a-second checklist, so uncached it dominated MacTorq's CPU time while a game ran.
+    private static let inspectionCache = Locked([String: (stamp: [Date], at: Date, bottle: CrossOverBottle)]())
+
     public func inspectBottle(at bottleURL: URL) -> CrossOverBottle {
+        // Valid while none of the inputs changed; the age cap is a backstop for anything the
+        // stamp does not cover (e.g. F1 25 being installed into a different library path).
+        let driveC = Self.resolveDriveC(in: bottleURL)
+        let stampPaths = [
+            bottleURL.appendingPathComponent("user.reg"),
+            bottleURL.appendingPathComponent("system.reg"),
+            driveC.appendingPathComponent("windows/system32/dinput8.dll"),
+            driveC.appendingPathComponent("Program Files (x86)/Steam/steamapps/common"),
+        ]
+        let stamp = stampPaths.map {
+            ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date) ?? .distantPast
+        }
+        let key = bottleURL.standardizedFileURL.path
+        if let hit = Self.inspectionCache.withLock({ $0[key] }),
+           hit.stamp == stamp, Date().timeIntervalSince(hit.at) < 30 {
+            return hit.bottle
+        }
+        let bottle = inspectBottleUncached(at: bottleURL)
+        Self.inspectionCache.withLock { $0[key] = (stamp, Date(), bottle) }
+        return bottle
+    }
+
+    private func inspectBottleUncached(at bottleURL: URL) -> CrossOverBottle {
         let fm = FileManager.default
         let driveC = Self.resolveDriveC(in: bottleURL)
         let sys32 = driveC.appendingPathComponent("windows/system32", isDirectory: true)
@@ -279,6 +312,10 @@ public final class CrossOverManager: @unchecked Sendable {
         let regText = (try? String(contentsOf: userReg, encoding: .utf8)) ?? ""
         let hasOverride = Self.hasDinput8Override(in: regText)
 
+        let systemReg = bottleURL.appendingPathComponent("system.reg")
+        let systemRegText = (try? String(contentsOf: systemReg, encoding: .utf8)) ?? ""
+        let hasHidraw = Self.hasWinebusHidraw(in: systemRegText, vidPids: Self.wheelHidrawVIDPIDs)
+
         let f1Exe = Self.findF1Executable(in: bottleURL)
 
         return CrossOverBottle(
@@ -288,6 +325,7 @@ public final class CrossOverManager: @unchecked Sendable {
             has32BitSyswow64: hasWow64,
             proxyInstalled: installed,
             dllOverrideConfigured: hasOverride,
+            wheelHidrawConfigured: hasHidraw,
             f1ExecutableURL: f1Exe
         )
     }
@@ -350,6 +388,23 @@ public final class CrossOverManager: @unchecked Sendable {
             let existingReg = (try? String(contentsOf: userReg, encoding: .utf8)) ?? "WINE REGISTRY Version 2\n"
             let updatedReg = Self.applyingDinput8Override(to: existingReg)
             try Data(updatedReg.utf8).write(to: userReg, options: .atomic)
+
+            // 5. Enable winebus hidraw mode for racing wheels in system.reg. Without this
+            //    Wine drops the wheel before DirectInput ever sees it, so the proxy has
+            //    nothing to forward and the game shows no wheel at all.
+            let systemReg = bottle.url.appendingPathComponent("system.reg")
+            let existingSystemReg = (try? String(contentsOf: systemReg, encoding: .utf8))
+                ?? "WINE REGISTRY Version 2\n"
+            let updatedSystemReg = Self.applyingWinebusHidraw(
+                to: existingSystemReg,
+                vidPids: Self.wheelHidrawVIDPIDs
+            )
+            if updatedSystemReg != existingSystemReg {
+                try Data(updatedSystemReg.utf8).write(to: systemReg, options: .atomic)
+                logNotice(.crossover, """
+                    Enabled winebus hidraw mode for \(Self.wheelHidrawVIDPIDs.count) wheel ID(s)                     in '\(bottle.name)' — restart the bottle (or quit CrossOver) for it to take effect
+                    """)
+            }
         } catch let e as CrossOverError {
             throw e
         } catch {
@@ -387,6 +442,14 @@ public final class CrossOverManager: @unchecked Sendable {
                 let cleaned = Self.removingDinput8Override(from: existingReg)
                 try Data(cleaned.utf8).write(to: userReg, options: .atomic)
             }
+
+            let systemReg = bottle.url.appendingPathComponent("system.reg")
+            if let existingSystemReg = try? String(contentsOf: systemReg, encoding: .utf8) {
+                let cleaned = Self.removingWinebusHidraw(from: existingSystemReg)
+                if cleaned != existingSystemReg {
+                    try Data(cleaned.utf8).write(to: systemReg, options: .atomic)
+                }
+            }
         } catch {
             throw CrossOverError.ioError(error.localizedDescription)
         }
@@ -405,13 +468,42 @@ public final class CrossOverManager: @unchecked Sendable {
         return data.range(of: marker1) != nil || data.range(of: marker2) != nil
     }
 
+    /// Checks whether the file at `url` is a legacy official Torqer or `crossg29` shim.
+    public static func isLegacyTorqerDLL(at url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return false }
+        let markers = [
+            Data("TORQER_DI_VERSION".utf8),
+            Data("Torqer class factory".utf8),
+            Data("crossg29".utf8),
+        ]
+        return markers.contains { data.range(of: $0) != nil }
+    }
+
     private static func installDLLFile(source: URL, targetDirectory: URL) throws {
         let fm = FileManager.default
         let dst = targetDirectory.appendingPathComponent("dinput8.dll")
         let backup = targetDirectory.appendingPathComponent("dinput8_orig.dll")
+        let legacyRealBackup = targetDirectory.appendingPathComponent("dinput8_real.dll")
+        let legacyCrossG29Backup = targetDirectory.appendingPathComponent("dinput8.dll.crossg29-backup")
+
+        // Remove any legacy crossg29 backup
+        if fm.fileExists(atPath: legacyCrossG29Backup.path) {
+            try? fm.removeItem(at: legacyCrossG29Backup)
+        }
+
+        // If the old official Torqer left `dinput8_real.dll` (the genuine Wine builtin DLL) and put its own shim in `dinput8_orig.dll` or `dinput8.dll`,
+        // promote `dinput8_real.dll` to `dinput8_orig.dll` and delete the old Torqer shim.
+        if fm.fileExists(atPath: legacyRealBackup.path) {
+            if fm.fileExists(atPath: backup.path) {
+                try fm.removeItem(at: backup)
+            }
+            try fm.moveItem(at: legacyRealBackup, to: backup)
+        } else if fm.fileExists(atPath: backup.path), isLegacyTorqerDLL(at: backup) {
+            try fm.removeItem(at: backup)
+        }
 
         if fm.fileExists(atPath: dst.path) {
-            if !isMacTorqDLL(at: dst) {
+            if !isMacTorqDLL(at: dst) && !isLegacyTorqerDLL(at: dst) {
                 if fm.fileExists(atPath: backup.path) {
                     try fm.removeItem(at: backup)
                 }
@@ -427,8 +519,22 @@ public final class CrossOverManager: @unchecked Sendable {
         let fm = FileManager.default
         let dst = targetDirectory.appendingPathComponent("dinput8.dll")
         let backup = targetDirectory.appendingPathComponent("dinput8_orig.dll")
+        let legacyRealBackup = targetDirectory.appendingPathComponent("dinput8_real.dll")
+        let legacyCrossG29Backup = targetDirectory.appendingPathComponent("dinput8.dll.crossg29-backup")
 
-        if fm.fileExists(atPath: dst.path), isMacTorqDLL(at: dst) {
+        if fm.fileExists(atPath: legacyCrossG29Backup.path) {
+            try? fm.removeItem(at: legacyCrossG29Backup)
+        }
+        if fm.fileExists(atPath: legacyRealBackup.path) {
+            if fm.fileExists(atPath: backup.path) {
+                try fm.removeItem(at: backup)
+            }
+            try fm.moveItem(at: legacyRealBackup, to: backup)
+        } else if fm.fileExists(atPath: backup.path), isLegacyTorqerDLL(at: backup) {
+            try fm.removeItem(at: backup)
+        }
+
+        if fm.fileExists(atPath: dst.path), (isMacTorqDLL(at: dst) || isLegacyTorqerDLL(at: dst)) {
             try fm.removeItem(at: dst)
         }
         if fm.fileExists(atPath: backup.path) {
@@ -485,6 +591,168 @@ public final class CrossOverManager: @unchecked Sendable {
         if !suffix.hasSuffix("\n") { suffix.append("\n") }
         suffix.append("\n[Software\\\\Wine\\\\DllOverrides] 1700000000\n\"dinput8\"=\"native,builtin\"\n")
         return suffix
+    }
+
+    // MARK: - winebus hidraw configuration
+
+    /// `VID:PID` pairs that `winebus` must expose in hidraw mode.
+    ///
+    /// Wine's macOS IOHID backend classifies a wheel as a "hidraw" device, and
+    /// `winebus.sys` then *drops* it unless its `VID:PID` is listed in the service's
+    /// `EnableHidraw` value — the device never reaches DirectInput at all. The symptom is
+    /// `EnumDevices` returning `S_OK` with only "Wine Mouse" and "Wine Keyboard", which is
+    /// exactly how a connected G29 ends up greyed out in F1 25's controller screen. Wine's
+    /// own trace for the unconfigured case reads:
+    ///
+    ///     warn:hid:bus_main_thread ignoring hidraw device 046d:c24f with usages 0001:0004
+    ///
+    /// Listing every wheel MacTorq supports is intentional: hidraw mode is what preserves
+    /// the full axis set and leaves force feedback to MacTorqDI rather than SDL's gamepad
+    /// mapping. The value is a comma-separated list of uppercase `VID:PID` pairs.
+    public static var wheelHidrawVIDPIDs: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for model in WheelCatalog.all where model.vendorID != 0 {
+            for productID in model.productIDs where productID != 0 {
+                let key = String(format: "%04X:%04X", model.vendorID, productID)
+                if seen.insert(key).inserted {
+                    result.append(key)
+                }
+            }
+        }
+        return result.sorted()
+    }
+
+    /// Section header MacTorq creates when a prefix has no `winebus` service section at all.
+    static let winebusSectionMarker = "System\\\\CurrentControlSet\\\\Services\\\\winebus"
+
+    /// True when `line` is a `winebus` service section header under *any* control set.
+    ///
+    /// Wine prefixes do not agree on the name. CrossOver bottles materialise
+    /// `[System\\CurrentControlSet\\Services\\winebus]`, while a prefix created by
+    /// Sikarugir's `WSS-wineprefixcreate` writes `[System\\ControlSet001\\Services\\winebus]`
+    /// — `CurrentControlSet` is a registry link that need not exist as literal text in the
+    /// hive. Matching only `CurrentControlSet` silently appended a *new* section that Wine
+    /// never reads, so `EnableHidraw` had no effect and the wheel stayed invisible to the
+    /// game, which is the precise failure this whole mechanism exists to prevent.
+    static func isWinebusSectionHeader(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        // Headers carry a trailing modification timestamp —
+        // `[System\\ControlSet001\\Services\\winebus] 1792993075` — so the key name has to be
+        // read out from between the brackets rather than matched against the end of the line.
+        guard trimmed.hasPrefix("["),
+              let close = trimmed.firstIndex(of: "]") else {
+            return false
+        }
+        let name = trimmed[trimmed.index(after: trimmed.startIndex)..<close].lowercased()
+        guard name.hasSuffix("\\\\services\\\\winebus") else { return false }
+        return name.hasPrefix("system\\\\currentcontrolset\\\\")
+            || name.hasPrefix("system\\\\controlset")
+    }
+
+    /// Parses the existing `EnableHidraw` list out of a `system.reg` body.
+    /// Union of `EnableHidraw` across every `winebus` section in the hive.
+    ///
+    /// A prefix can carry more than one control set; preserving entries from all of them
+    /// means a user's or CrossOver's own additions are never dropped by a merge.
+    static func existingWinebusHidraw(in regContent: String) -> [String] {
+        var inSection = false
+        var found: Set<String> = []
+        for raw in regContent.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inSection = isWinebusSectionHeader(line)
+                continue
+            }
+            guard inSection else { continue }
+            let normalized = line.replacingOccurrences(of: " ", with: "")
+            guard normalized.lowercased().hasPrefix("\"enablehidraw\"=\"") else { continue }
+            guard let open = normalized.range(of: "=\""),
+                  let close = normalized.range(of: "\"", range: open.upperBound..<normalized.endIndex)
+            else { continue }
+            for pair in String(normalized[open.upperBound..<close.lowerBound]).components(separatedBy: ",") {
+                let trimmed = pair.trimmingCharacters(in: .whitespaces).uppercased()
+                if !trimmed.isEmpty { found.insert(trimmed) }
+            }
+        }
+        return found.sorted()
+    }
+
+    /// True when every pair in `vidPids` is already present in `EnableHidraw`.
+    public static func hasWinebusHidraw(in regContent: String, vidPids: [String]) -> Bool {
+        guard !vidPids.isEmpty else { return true }
+        let existing = Set(existingWinebusHidraw(in: regContent))
+        return vidPids.allSatisfy { existing.contains($0.uppercased()) }
+    }
+
+    /// Returns `system.reg` with `vidPids` merged into `winebus`'s `EnableHidraw` value.
+    /// Pairs already listed by the user (or by CrossOver) are preserved.
+    /// Returns `regContent` with `vidPids` merged into `EnableHidraw` in **every** `winebus`
+    /// service section present in the hive.
+    ///
+    /// Updating all of them rather than the first match is what makes this work across
+    /// runtimes: a CrossOver bottle names the section `CurrentControlSet`, a Sikarugir prefix
+    /// names it `ControlSet001`, and a prefix may contain both. Only when no `winebus`
+    /// section exists at all is one appended.
+    public static func applyingWinebusHidraw(to regContent: String, vidPids: [String]) -> String {
+        guard !vidPids.isEmpty else { return regContent }
+        let merged = Set(existingWinebusHidraw(in: regContent))
+            .union(vidPids.map { $0.uppercased() })
+            .sorted()
+        let entry = "\"EnableHidraw\"=\"\(merged.joined(separator: ","))\""
+
+        var lines = regContent.components(separatedBy: "\n")
+        var sectionHeaderIndices: [Int] = []
+        for (idx, raw) in lines.enumerated() where isWinebusSectionHeader(raw) {
+            sectionHeaderIndices.append(idx)
+        }
+
+        guard !sectionHeaderIndices.isEmpty else {
+            var suffix = regContent
+            if !suffix.hasSuffix("\n") { suffix.append("\n") }
+            suffix.append("\n[\(winebusSectionMarker)] 1700000000\n\(entry)\n")
+            return suffix
+        }
+
+        // Rewrite from the bottom up so earlier indices stay valid as lines shift.
+        for headerIndex in sectionHeaderIndices.reversed() {
+            var j = headerIndex + 1
+            while j < lines.count && !lines[j].trimmingCharacters(in: .whitespaces).hasPrefix("[") {
+                let t = lines[j].trimmingCharacters(in: .whitespaces)
+                    .replacingOccurrences(of: " ", with: "").lowercased()
+                if t.hasPrefix("\"enablehidraw\"=") {
+                    lines.remove(at: j)
+                } else {
+                    j += 1
+                }
+            }
+            lines.insert(entry, at: headerIndex + 1)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Removes MacTorq's `EnableHidraw` entry from `winebus`.
+    public static func removingWinebusHidraw(from regContent: String) -> String {
+        var lines = regContent.components(separatedBy: "\n")
+        var inSection = false
+        var i = 0
+        while i < lines.count {
+            let line = lines[i].trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") {
+                inSection = isWinebusSectionHeader(line)
+                i += 1
+                continue
+            }
+            if inSection {
+                let t = line.replacingOccurrences(of: " ", with: "").lowercased()
+                if t.hasPrefix("\"enablehidraw\"=") {
+                    lines.remove(at: i)
+                    continue
+                }
+            }
+            i += 1
+        }
+        return lines.joined(separator: "\n")
     }
 
     public static func removingDinput8Override(from regContent: String) -> String {

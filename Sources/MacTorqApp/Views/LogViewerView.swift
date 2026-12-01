@@ -10,31 +10,35 @@ public struct LogViewerView: View {
 
     public var body: some View {
         let s = vm.snapshot
-        VStack(alignment: .leading, spacing: 12) {
-            // Real-time loop & UDP diagnostics header
-            HStack(spacing: 18) {
-                diagMetric("Loop Rate", String(format: "%.0f Hz", s.loopStats.rateHz))
-                diagMetric("Period p50 / p99", String(format: "%.2f / %.2f ms", s.loopStats.period.p50, s.loopStats.period.p99))
-                diagMetric("Work p99", String(format: "%.3f ms", s.loopStats.work.p99))
-                diagMetric("Overruns", "\(s.loopStats.overruns)")
-                diagMetric("Telemetry Pkts", "\(s.telemetryUDPStats.packets)")
-                diagMetric("Bridge Pkts", "\(s.bridgeUDPStats.packets)")
-                Spacer()
+        VStack(alignment: .leading, spacing: 14) {
+            PageHeader(
+                title: "Diagnostics",
+                subtitle: "Engine timing, network traffic and the live event log.",
+                symbol: "terminal"
+            ) {
                 Picker("Category", selection: $vm.selectedLogCategory) {
                     Text("All Categories").tag(LogCategory?.none)
                     ForEach(LogCategory.allCases, id: \.self) { c in
-                        Text(c.rawValue.uppercased()).tag(LogCategory?.some(c))
+                        Text(c.rawValue.capitalized).tag(LogCategory?.some(c))
                     }
                 }
-                .frame(width: 160)
+                .labelsHidden()
+                .frame(width: 150)
 
                 Button("Clear") {
                     vm.clearLogs()
                 }
                 .buttonStyle(.bordered)
             }
-            .padding(14)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+
+            HStack(spacing: 12) {
+                diagMetric("Loop rate", String(format: "%.0f Hz", s.loopStats.rateHz))
+                diagMetric("Period p50 / p99", String(format: "%.2f / %.2f ms", s.loopStats.period.p50, s.loopStats.period.p99))
+                diagMetric("Work p99", String(format: "%.3f ms", s.loopStats.work.p99))
+                diagMetric("Overruns", "\(s.loopStats.overruns)")
+                diagMetric("Telemetry packets", "\(s.telemetryUDPStats.packets)")
+                diagMetric("Bridge packets", "\(s.bridgeUDPStats.packets)")
+            }
 
             List(vm.filteredLogs.reversed()) { entry in
                 HStack(alignment: .top, spacing: 10) {
@@ -52,19 +56,26 @@ public struct LogViewerView: View {
                 }
                 .padding(.vertical, 2)
             }
+            .scrollContentBackground(.hidden)
+            .well(cornerRadius: 12)
             .clipShape(RoundedRectangle(cornerRadius: 12))
         }
-        .padding(16)
+        .padding(20)
     }
 
     private func diagMetric(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(title)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
-                .font(.system(.caption, design: .monospaced).bold())
+                .font(.system(.callout, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+                .lineLimit(1)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card(accent: Theme.accent)
     }
 
     private func color(for level: LogLevel) -> Color {

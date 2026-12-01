@@ -1,0 +1,15 @@
+{
+  "antiCheatFlag" : true,
+  "defaultPreset" : "F1 25 — Direct Drive (8 Nm)",
+  "executableName" : "F1_25.exe",
+  "id" : "f1-25",
+  "knownIssues" : [
+    "Requires D3DMetal (or DXMT fallback) on Apple Silicon with MSync disabled if startup hangs occur.",
+    "Not supported on macOS/Wine due to EA Javelin Anti-Cheat."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "F1 25",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 3059520,
+  "telemetrySource" : "f1"
+}

@@ -143,6 +143,10 @@ public final class FFBEngine: @unchecked Sendable {
     private let renderLock: Locked<RenderContext>
     private let driverLock = Locked<WheelDriver>(SimulatedWheelDriver())
     private let runningLock = Locked(false)
+    /// Last hardware wheel bound by `setDriver`, used to recover after a USB re-enumeration.
+    private let lastHardwareWheelLock = Locked<DiscoveredWheel?>(nil)
+    /// Rate limiter for the undecodable-datagram warning.
+    private let lastUndecodableLogNsLock = Locked<UInt64>(0)
 
     private var realtimeLoop: RealtimeLoop?
     private var telemetryReceiver: UDPReceiver?
@@ -241,8 +245,13 @@ public final class FFBEngine: @unchecked Sendable {
             d = newDriver
             return prev
         }
-        oldDriver.transport.setInputReportHandler(nil)
-        oldDriver.shutdown()
+        if oldDriver !== newDriver {
+            oldDriver.transport.setInputReportHandler(nil)
+            oldDriver.shutdown()
+            // Release the old IOHIDDevice before the new transport opens, so re-selecting
+            // the same wheel cannot leave two open handles on one device.
+            oldDriver.transport.close()
+        }
 
         do {
             try newDriver.initialize()
@@ -260,7 +269,70 @@ public final class FFBEngine: @unchecked Sendable {
             try? newDriver.setRotationRange(rotation)
         }
         bindDriverInput(newDriver)
+        rememberHardwareBinding(newDriver)
         logNotice(.hid, "Active wheel driver set to \(newDriver.model.displayName) [\(newDriver.transport.info.vidPid)]")
+    }
+
+    // MARK: - Hot-plug recovery
+
+    /// Records the hardware wheel currently bound, so it can be recovered after a USB reset.
+    /// Selecting the simulated wheel clears it, which is what keeps hot-plug recovery from
+    /// overriding a deliberate choice of simulated physics.
+    private func rememberHardwareBinding(_ driver: WheelDriver) {
+        if driver.transport is IOHIDTransport {
+            lastHardwareWheelLock.set(DiscoveredWheel(
+                info: driver.transport.info,
+                model: driver.model,
+                hasDriver: true
+            ))
+        } else {
+            lastHardwareWheelLock.set(nil)
+        }
+    }
+
+    /// Reacts to `HIDDeviceManager` hot-plug events.
+    ///
+    /// CrossOver's `winebus.sys` re-probes the G29 on USB when F1 25 launches, which makes
+    /// macOS tear down the old `IOHIDDevice` and publish a new one under a fresh registry ID.
+    /// Without this the engine kept a dead handle: input stopped and re-opening failed with
+    /// `kIOReturnBadArgument`. Here the re-enumerated wheel is re-bound within one callback.
+    private func handleDeviceListChange(_ wheels: [DiscoveredWheel]) {
+        guard let remembered = lastHardwareWheelLock.value else { return }
+        let driver = driverLock.value
+
+        let stillAttached = wheels.contains { $0.info.registryID == remembered.info.registryID }
+        let replacement = wheels.first {
+            $0.info.vendorID == remembered.info.vendorID && $0.info.productID == remembered.info.productID
+        }
+
+        if stillAttached, driver.transport is IOHIDTransport {
+            return // nothing changed for the active wheel
+        }
+
+        guard let replacement else {
+            if driver.transport is IOHIDTransport {
+                logWarning(.hid, "\(remembered.model.displayName) disconnected — falling back to simulated wheel")
+                let sim = SimulatedWheelDriver()
+                setDriver(sim)
+                // setDriver clears the remembered binding; restore it so a replug recovers.
+                lastHardwareWheelLock.set(remembered)
+            }
+            return
+        }
+
+        if driver.transport is IOHIDTransport,
+           driver.transport.info.registryID == replacement.info.registryID {
+            return // already bound to this exact device
+        }
+
+        do {
+            let rebound = try deviceManager.openDriver(for: replacement)
+            setDriver(rebound)
+            logNotice(.hid, "Re-bound \(rebound.model.displayName) after USB re-enumeration")
+        } catch {
+            logWarning(.hid, "Could not re-bind \(replacement.model.displayName): \(error)")
+            lastHardwareWheelLock.set(remembered)
+        }
     }
 
     /// Scans USB HID devices and attaches the first supported wheel, or falls back to `SimulatedWheelDriver`.
@@ -355,6 +427,16 @@ public final class FFBEngine: @unchecked Sendable {
             }
         }
 
+        // Hot-plug monitoring. Without this the engine never noticed the G29 being
+        // re-enumerated when CrossOver launched the game, and silently kept a dead handle.
+        deviceManager.startMonitoring { [weak self] wheels in
+            // Hop off the IOHIDManager callback before opening/closing devices, so IOKit is
+            // never re-entered while it is still delivering a matching/removal notification.
+            DispatchQueue.main.async {
+                self?.handleDeviceListChange(wheels)
+            }
+        }
+
         let rate = clamp(min(cfg.targetRateHz, driver.preferredUpdateRateHz), 50, 1000)
         renderLock.withLock {
             $0.hapticsEngine = HapticsEngine(sampleRateHz: rate)
@@ -384,6 +466,7 @@ public final class FFBEngine: @unchecked Sendable {
         bridgeReceiver?.stop()
         bridgeReceiver = nil
         telemetryForwarder = nil
+        deviceManager.stopMonitoring()
 
         driverLock.value.shutdown()
         if wasRunning {
@@ -420,9 +503,38 @@ public final class FFBEngine: @unchecked Sendable {
             telemetryState.ingest(packet, nowNs: nowNs)
             return
         }
+        // An F1-format datagram that still failed to decode must not be retried as BeamNG:
+        // the OutGauge parser accepts anything over 92 bytes, so it would reinterpret the
+        // F1 payload as floats and push garbage telemetry into the FFB pipeline.
+        if F1TelemetryParser.looksLikeF1Datagram(datagram) {
+            reportUndecodableF1Datagram(datagram, nowNs: nowNs)
+            return
+        }
         if let beamPacket = try? BeamNGTelemetryParser.parse(datagram) {
             telemetryState.ingestBeamNG(beamPacket, nowNs: nowNs)
         }
+    }
+
+    /// Logs an undecodable F1 datagram at most once every 5 seconds.
+    /// Without this the engine would silently sit on `WAITING` with no explanation, and
+    /// logging per datagram would emit at the game's send rate.
+    private func reportUndecodableF1Datagram(_ datagram: UnsafeRawBufferPointer, nowNs: UInt64) {
+        let shouldLog = lastUndecodableLogNsLock.withLock { last -> Bool in
+            if last != 0 && nowNs &- last < 5_000_000_000 { return false }
+            last = nowNs
+            return true
+        }
+        guard shouldLog else { return }
+        let reason: String
+        do {
+            _ = try F1TelemetryParser.parse(datagram)
+            reason = "decoded on retry"
+        } catch let e as F1ParseError {
+            reason = e.description
+        } catch {
+            reason = "\(error)"
+        }
+        logWarning(.telemetry, "Ignoring undecodable F1 datagram (\(datagram.count) bytes): \(reason)")
     }
 
     public func handleBeamNGDatagram(_ datagram: UnsafeRawBufferPointer, nowNs: UInt64 = MonotonicClock.nanoseconds()) {
@@ -587,8 +699,11 @@ public final class FFBEngine: @unchecked Sendable {
             )
             ctx.bridgeStatus.activeEffects = effectStore.effectCount
             ctx.bridgeStatus.playingEffects = playingCount
+            // Liveness comes from messages (the proxy heartbeats every 500 ms), never from "an
+            // effect is still playing": a crashed game leaves infinite effects playing forever.
             let bridgeFresh = (nowNs >= effectStore.lastUpdateNs && effectStore.lastUpdateNs > 0 &&
-                Double(nowNs &- effectStore.lastUpdateNs) / 1_000_000 <= 2500) || playingCount > 0
+                Double(nowNs &- effectStore.lastUpdateNs) / 1_000_000 <= 2500)
+                || ctx.bridgeStatus.isFresh(nowNs: nowNs, timeoutMs: 1000)
 
             // 2. Telemetry steering + 9 haptic layers + conditioning
             let hap = ctx.hapticsEngine.process(
@@ -604,7 +719,7 @@ public final class FFBEngine: @unchecked Sendable {
             let sourceFresh: Bool
             switch preset.mode {
             case .native:
-                rawMixed = diForce + hap.conditioning
+                rawMixed = (bridgeFresh ? diForce : 0) + hap.conditioning
                 sourceFresh = bridgeFresh || abs(hap.conditioning) > 1e-4
             case .hybrid:
                 let steeringBase = bridgeFresh ? diForce : (telFresh ? hap.aligningTorque : 0)

@@ -1,0 +1,24 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "Le Mans Ultimate",
+  "dllPatches" : [
+    {
+      "dllName" : "d2d1",
+      "downloadURL" : "https://github.com/Ybernz/lmu-d2d1-crossover/releases/download/v1.0/d2d1.dll",
+      "sha256" : "b55b75d6f9b1c50ff0d302e3dff9c9f22b47f3107890ac321b9de875054bf06c"
+    }
+  ],
+  "executableName" : "Le Mans Ultimate.exe",
+  "id" : "le-mans-ultimate",
+  "knownIssues" : [
+    "Offline only: online races require Easy Anti-Cheat, which does not run under Wine on macOS. MacTorq starts Le Mans Ultimate.exe directly, skipping the anti-cheat launcher.",
+    "Receives native DirectInput force feedback through the MacTorqDI proxy.",
+    "Uses a community d2d1.dll (sprite-batch fix) for this game only; translucent HUD sprites can look too faint."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "Le Mans Ultimate",
+  "needsSteamInBackground" : true,
+  "rendererChoice" : "dxmt",
+  "steamAppId" : 2399420,
+  "telemetrySource" : "none"
+}

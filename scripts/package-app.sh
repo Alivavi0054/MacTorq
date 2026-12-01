@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-1.1.0}"
+VERSION="${1:-1.2.0}"
 CONFIG="${CONFIG:-release}"
 DIST_DIR="dist"
 APP_BUNDLE="${DIST_DIR}/MacTorq.app"
@@ -41,6 +41,15 @@ if [ -f "Windows/MacTorqDI/build/x86/dinput8.dll" ]; then
     cp "Windows/MacTorqDI/build/x86/dinput8.dll" "${APP_BUNDLE}/Contents/Resources/MacTorqDI/x86/dinput8.dll"
 fi
 
+if [ -f "Resources/AppIcon.icns" ]; then
+    cp "Resources/AppIcon.icns" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+fi
+
+if [ -d "Resources/Games" ]; then
+    mkdir -p "${APP_BUNDLE}/Contents/Resources/Games"
+    cp -R Resources/Games/* "${APP_BUNDLE}/Contents/Resources/Games/"
+fi
+
 cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -50,6 +59,8 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>MacTorq</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>app.mactorq.MacTorq</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -60,6 +71,19 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <string>MacTorq</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>MacTorq tunes F1 25's graphics and telemetry settings, which the game keeps in Documents/My Games.</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>app.mactorq.MacTorq</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>mactorq</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>

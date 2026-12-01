@@ -1,0 +1,14 @@
+{
+  "antiCheatFlag" : true,
+  "defaultPreset" : "BeamNG.drive — Rally / Off-Road",
+  "executableName" : "WRC.exe",
+  "id" : "ea-sports-wrc",
+  "knownIssues" : [
+    "Not supported on macOS/Wine due to mandatory kernel-level EA Javelin Anti-Cheat enforcement."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "EA SPORTS WRC",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 1849250,
+  "telemetrySource" : "none"
+}

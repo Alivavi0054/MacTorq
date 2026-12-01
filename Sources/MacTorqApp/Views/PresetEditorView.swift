@@ -52,13 +52,18 @@ public struct PresetEditorView: View {
                                 .font(.caption2)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.secondary.opacity(0.2)))
+                                .background(Capsule().fill(Theme.accent.opacity(0.15)))
                         }
                     }
                 }
                 .buttonStyle(.plain)
                 .padding(.vertical, 3)
+                .listRowBackground(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(p.id == vm.editingPreset.id ? Theme.accent.opacity(0.16) : .clear)
+                )
             }
+            .scrollContentBackground(.hidden)
 
             HStack {
                 Button("Duplicate") {
@@ -74,6 +79,7 @@ public struct PresetEditorView: View {
             }
             .padding(12)
         }
+        .background(Theme.sidebar.opacity(0.5))
     }
 
     private var headerCard: some View {
@@ -95,7 +101,7 @@ public struct PresetEditorView: View {
             .onChange(of: vm.editingPreset.mode) { _, _ in vm.applyEditingPresetLive() }
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .surfaceCard()
     }
 
     private var steeringAndOutputCard: some View {
@@ -115,7 +121,7 @@ public struct PresetEditorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+            .surfaceCard()
 
             VStack(alignment: .leading, spacing: 10) {
                 Label("Torque Limiter & Output Protection", systemImage: "shield.lefthalf.filled")
@@ -129,7 +135,7 @@ public struct PresetEditorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+            .surfaceCard()
         }
     }
 
@@ -156,7 +162,7 @@ public struct PresetEditorView: View {
                 .frame(maxWidth: 360)
                 .onChange(of: vm.editingPreset.pedals.profile) { _, newProfile in
                     if newProfile == .logitechG29G920 {
-                        vm.editingPreset.pedals.throttleSource = .axisY
+                        vm.editingPreset.pedals.throttleSource = .auto
                         vm.editingPreset.pedals.brakeSource = .axisRz
                         vm.editingPreset.pedals.clutchSource = .auto
                         vm.editingPreset.pedals.invertThrottle = false
@@ -215,7 +221,7 @@ public struct PresetEditorView: View {
             }
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .surfaceCard()
     }
 
     private var advancedHapticCurveCard: some View {
@@ -235,7 +241,7 @@ public struct PresetEditorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+            .surfaceCard()
 
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
@@ -271,7 +277,7 @@ public struct PresetEditorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+            .surfaceCard()
         }
     }
 
@@ -287,7 +293,7 @@ public struct PresetEditorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+            .surfaceCard()
 
             VStack(alignment: .leading, spacing: 10) {
                 Label("Telemetry Steering Synthesis (SAT)", systemImage: "road.lanes")
@@ -299,7 +305,7 @@ public struct PresetEditorView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+            .surfaceCard()
         }
     }
 
@@ -325,7 +331,7 @@ public struct PresetEditorView: View {
             sliderRow("9. Engine RPM Vibration", value: $vm.editingPreset.haptics.engine.gain, range: 0...2, format: "%.0f%%", scale: 100)
         }
         .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .surfaceCard()
     }
 
     private func sliderRow(
@@ -335,17 +341,22 @@ public struct PresetEditorView: View {
         format: String,
         scale: Double = 1.0
     ) -> some View {
-        HStack {
-            Text(title)
-                .font(.caption)
-                .frame(width: 175, alignment: .leading)
+        // Label and value share a line above a full-width slider: a fixed-width label beside
+        // the slider left it with almost no track inside the two-column cards.
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(title)
+                    .font(.caption)
+                Spacer(minLength: 8)
+                Text(String(format: format, value.wrappedValue * scale))
+                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+            }
             Slider(value: value, in: range)
+                .controlSize(.small)
                 .onChange(of: value.wrappedValue) { _, _ in
                     vm.applyEditingPresetLive()
                 }
-            Text(String(format: format, value.wrappedValue * scale))
-                .font(.system(.caption, design: .monospaced))
-                .frame(width: 56, alignment: .trailing)
         }
     }
 }

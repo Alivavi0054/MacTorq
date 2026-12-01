@@ -189,3 +189,39 @@ public struct Oscillator: Sendable {
 
 @inline(__always)
 public func clamp<T: Comparable>(_ x: T, _ lo: T, _ hi: T) -> T { min(max(x, lo), hi) }
+
+// MARK: - Non-trapping numeric conversion
+
+/// Converts a floating-point value to `Int` without ever trapping.
+///
+/// `Int(someFloat)` is a *trapping* conversion in Swift: NaN, infinity, or a magnitude
+/// beyond `Int`'s range terminates the process with `SIGTRAP`. Wrapping the result in
+/// `UInt16(clamping:)` does not help, because the trap happens in the inner conversion.
+///
+/// Every telemetry field reaching this code comes from a UDP datagram, and the telemetry
+/// socket is bound to `0.0.0.0`, so any datagram on the network can supply arbitrary bit
+/// patterns. Parsing must therefore degrade to a defined value instead of crashing.
+/// NaN maps to `0`; infinities and out-of-range magnitudes clamp to `Int.min`/`Int.max`,
+/// matching the semantics of the integer `Int(clamping:)` initialisers.
+@inlinable
+public func safeInt<T: BinaryFloatingPoint>(_ value: T) -> Int {
+    if value.isNaN { return 0 }
+    // T(Int.max) rounds to 2^63, which is itself out of range for Int, so compare with
+    // >= / <= to catch the boundary before the trapping conversion runs.
+    if value >= T(Int.max) { return Int.max }
+    if value <= T(Int.min) { return Int.min }
+    return Int(value)
+}
+
+/// Rounds then converts without trapping. See `safeInt(_:)`.
+@inlinable
+public func safeRoundedInt<T: BinaryFloatingPoint>(_ value: T) -> Int {
+    safeInt(value.rounded())
+}
+
+/// Replaces a non-finite value with `fallback`, so NaN never propagates into the
+/// force-feedback pipeline (where it would silently zero or spike the output torque).
+@inlinable
+public func finiteOr<T: BinaryFloatingPoint>(_ value: T, _ fallback: T = 0) -> T {
+    value.isFinite ? value : fallback
+}

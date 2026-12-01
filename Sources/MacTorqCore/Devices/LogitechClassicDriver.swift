@@ -23,6 +23,9 @@ public final class LogitechClassicDriver: WheelDriver, @unchecked Sendable {
         var flashPhase: Bool = false
         var lastFlashToggleNs: UInt64 = 0
         var pedalSettings: PedalSettings = .logitechG29G920
+        /// Last constant-force level written, nil after a stop so the next level always goes out.
+        var lastTorqueLevel: UInt8?
+        var lastTorqueSendNs: UInt64 = 0
     }
 
     public init(model: WheelModel, transport: HIDTransport) {
@@ -76,6 +79,7 @@ public final class LogitechClassicDriver: WheelDriver, @unchecked Sendable {
     }
 
     public func stopAllForces() throws {
+        stateLock.withLock { $0.lastTorqueLevel = nil }
         try send7([0xF3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
     }
 
@@ -101,9 +105,24 @@ public final class LogitechClassicDriver: WheelDriver, @unchecked Sendable {
         }
     }
 
+    /// Each write blocks ~2 ms on USB (one G29 interval) and costs CPU in the HID driver, so an
+    /// unchanged level is skipped; it is still re-sent every 100 ms in case a write was lost.
     public func setTorque(_ normalized: Double) throws {
         let level = Self.encodeTorqueLevel(normalized)
-        try send7([0x11, 0x00, level, 0x00, 0x00, 0x00, 0x00])
+        let now = MonotonicClock.nanoseconds()
+        let skip = stateLock.withLock { st -> Bool in
+            if st.lastTorqueLevel == level && now &- st.lastTorqueSendNs < 100_000_000 { return true }
+            st.lastTorqueLevel = level
+            st.lastTorqueSendNs = now
+            return false
+        }
+        if skip { return }
+        do {
+            try send7([0x11, 0x00, level, 0x00, 0x00, 0x00, 0x00])
+        } catch {
+            stateLock.withLock { $0.lastTorqueLevel = nil }
+            throw error
+        }
     }
 
     /// Encodes a normalised torque `-1...1` into the Logitech 8-bit level (`0x01...0xFF`, `0x80` = 0).

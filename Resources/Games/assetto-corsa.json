@@ -1,0 +1,15 @@
+{
+  "antiCheatFlag" : false,
+  "defaultPreset" : "Assetto Corsa — GT3 / Road",
+  "executableName" : "acs.exe",
+  "id" : "assetto-corsa",
+  "knownIssues" : [
+    "Direct3D 11 race engine (acs.exe) runs cleanly under DXVK or D3DMetal.",
+    "Original WPF launcher requires .NET 4.8; launching via Content Manager or acs.exe directly is recommended."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "Assetto Corsa",
+  "rendererChoice" : "dxvk",
+  "steamAppId" : 244210,
+  "telemetrySource" : "ac"
+}

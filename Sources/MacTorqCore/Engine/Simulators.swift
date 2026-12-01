@@ -276,6 +276,30 @@ public enum TelemetrySimulator {
             w.zeros(32)
             return w.bytes
 
+        case let .lapData(header, l):
+            let stride = F1LapData.stride(format: header.packetFormat)
+            let pad = F1LapData.distanceOffset(format: header.packetFormat) - 8
+            var w = ByteWriter(capacity: F1PacketHeader.size + F1PacketHeader.maxCars * stride + 2)
+            encodeHeader(header, into: &w)
+            for car in 0..<F1PacketHeader.maxCars {
+                guard car == Int(header.playerCarIndex) else { w.zeros(stride); continue }
+                w.u32(l.lastLapTimeMs)
+                w.u32(l.currentLapTimeMs)
+                w.zeros(pad)
+                w.f32(l.lapDistance)
+                w.f32(l.totalDistance)
+                w.f32(0)
+                w.u8(0)
+                w.u8(l.currentLapNum)
+                w.u8(l.pitStatus)
+                w.u8(0)
+                w.u8(l.sector)
+                w.u8(l.currentLapInvalid)
+                w.zeros(stride - pad - 8 - 18)
+            }
+            w.zeros(2)
+            return w.bytes
+
         case let .event(header, ev):
             var w = ByteWriter(capacity: F1PacketHeader.size + 16)
             encodeHeader(header, into: &w)

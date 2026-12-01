@@ -2,7 +2,7 @@ import Foundation
 
 /// Current application version and semantic version comparison utilities.
 public enum MacTorqVersion {
-    public static let current = "1.1.0"
+    public static let current = "1.2.0"
 
     /// Normalizes a version or git tag (e.g. `"v1.2.0"` -> `[1, 2, 0]`).
     public static func parseComponents(_ versionString: String) -> [Int] {

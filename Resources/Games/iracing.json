@@ -1,0 +1,14 @@
+{
+  "antiCheatFlag" : true,
+  "defaultPreset" : "Assetto Corsa — GT3 / Road",
+  "executableName" : "iRacingSim64DX11.exe",
+  "id" : "iracing",
+  "knownIssues" : [
+    "Not supported on macOS/Wine due to mandatory kernel-level Easy Anti-Cheat (EAC) / EOS enforcement."
+  ],
+  "launchMethod" : "runtime",
+  "name" : "iRacing",
+  "rendererChoice" : "d3dmetal",
+  "steamAppId" : 266410,
+  "telemetrySource" : "none"
+}

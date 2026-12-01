@@ -117,6 +117,16 @@ public protocol HIDTransport: AnyObject, Sendable {
     func getReport(_ kind: HIDReportKind, reportID: UInt8, length: Int) throws -> [UInt8]
     /// Registers a handler for incoming input reports (report ID, payload including the ID byte if any).
     func setInputReportHandler(_ handler: (@Sendable (_ reportID: UInt32, _ bytes: UnsafeRawBufferPointer, _ timestampNs: UInt64) -> Void)?)
+    /// Releases the underlying OS device handle.
+    ///
+    /// Must be called before another transport opens the same device: leaving the previous
+    /// `IOHIDDevice` open and scheduled on the run loop is what made re-selecting the active
+    /// wheel fail. Transports with no OS handle (simulated, mock) inherit a no-op default.
+    func close()
+}
+
+extension HIDTransport {
+    public func close() {}
 }
 
 /// A force-feedback wheel driver speaking one protocol family.
@@ -187,6 +197,16 @@ public final class MockHIDTransport: HIDTransport, @unchecked Sendable {
 
     public var writes: [Write] { lock.value }
     public func clearWrites() { lock.set([]) }
+
+    private let closeCountLock = Locked(0)
+    /// Number of times `close()` was called — lets tests assert that the engine releases a
+    /// previous transport before binding a new one.
+    public var closeCount: Int { closeCountLock.value }
+
+    public func close() {
+        closeCountLock.withLock { $0 += 1 }
+        handlerBox.set(nil)
+    }
 
     /// Queues a response returned by the next `getReport` for `reportID`.
     public func enqueueResponse(reportID: UInt8, _ bytes: [UInt8]) {
